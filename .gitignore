@@ -1,0 +1,9 @@
+target/
+android/build/
+android/libs/extracted/
+android/*.apk
+android/*.idsig
+android/*.jks
+clients/__pycache__/
+*.pyc
+.DS_Store

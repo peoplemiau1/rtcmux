@@ -1,0 +1,12 @@
+role: client
+psk: "0000000000000000000000000000000000000000000000000000000000000000"
+socks5_listen: "127.0.0.1:1081"
+stats_listen: "127.0.0.1:25497"
+fec:
+  enabled: false
+legs:
+  - type: ktalk
+    name: ktalk-1
+    room_url: "https://tenant.ktalk.ru/your-room"
+    display_name: "Guest"
+    max_bitrate_bps: 80000000

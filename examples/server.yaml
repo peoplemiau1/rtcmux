@@ -1,0 +1,11 @@
+role: server
+psk: "0000000000000000000000000000000000000000000000000000000000000000"
+fec:
+  enabled: false
+stats_listen: "127.0.0.1:25496"
+legs:
+  - type: ktalk
+    name: ktalk-1
+    room_url: "https://tenant.ktalk.ru/your-room"
+    display_name: "Host"
+    max_bitrate_bps: 80000000
