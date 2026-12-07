@@ -448,7 +448,7 @@ pub extern "C" fn rtcmux_start(
         let mux_srv = Arc::clone(&mux);
         let listen_clone = listen_addr.clone();
         let server_handle = tokio::spawn(async move {
-            if let Err(err) = run_socks5_server_with_options(
+            let _ = run_socks5_server_with_options(
                 &listen_clone,
                 mux_srv,
                 udp_rx,
@@ -456,10 +456,7 @@ pub extern "C" fn rtcmux_start(
                 Some(bound_tx),
                 shutdown_rx,
             )
-            .await
-            {
-                push_log("ERR", &format!("SOCKS5 stopped: {err}"));
-            }
+            .await;
         });
 
         let bound_addr = match tokio::time::timeout(Duration::from_secs(3), bound_rx).await {
@@ -533,7 +530,7 @@ pub extern "C" fn rtcmux_start(
             bp
         }
         Err(e) => {
-            set_last_error(&format!("Start failed: {e}"));
+            set_last_error(&format!("Start failed: {e:#}"));
             -1
         }
     }

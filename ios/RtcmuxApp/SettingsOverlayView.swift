@@ -105,7 +105,7 @@ struct SettingsOverlayView: View {
 
                     VStack(spacing: 0) {
                         settingRow(title: "SOCKS5 PORT", subtitle: "Local listen port") {
-                            TextField("1080", text: $portText)
+                            TextField("10808", text: $portText)
                                 .keyboardType(.numberPad)
                                 .multilineTextAlignment(.center)
                                 .font(.system(size: 12, weight: .bold, design: .monospaced))

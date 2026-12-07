@@ -57,14 +57,14 @@ final class RtcmuxStore: ObservableObject {
     @Published var laneCount: Int = 6
     @Published var quicEnabled: Bool = false
     @Published var ipv6Enabled: Bool = true
-    @Published var socksPort: Int = 1080
+    @Published var socksPort: Int = 10808
     @Published var lanBind: Bool = false
     @Published var keepAwake: Bool = true
 
     @Published var state: TunnelState = .offline
     @Published var upLegs: Int = 0
     @Published var totalLegs: Int = 0
-    @Published var activePort: Int = 1080
+    @Published var activePort: Int = 10808
     @Published var minRttMs: Double = 0
     @Published var rxRate: UInt64 = 0
     @Published var txRate: UInt64 = 0
@@ -266,7 +266,7 @@ final class RtcmuxStore: ObservableObject {
         laneCount = 6
         quicEnabled = false
         ipv6Enabled = true
-        socksPort = 1080
+        socksPort = 10808
         lanBind = false
         keepAwake = true
         savePrefs()
@@ -390,7 +390,7 @@ final class RtcmuxStore: ObservableObject {
             ipv6Enabled = defaults.bool(forKey: Self.keyIpv6)
         }
         let storedPort = defaults.integer(forKey: Self.keySocksPort)
-        socksPort = (storedPort >= 1024 && storedPort <= 65535) ? storedPort : 1080
+        socksPort = (storedPort >= 1024 && storedPort <= 65535) ? storedPort : 10808
         lanBind = defaults.bool(forKey: Self.keyLanBind)
         if defaults.object(forKey: Self.keyKeepAwake) != nil {
             keepAwake = defaults.bool(forKey: Self.keyKeepAwake)

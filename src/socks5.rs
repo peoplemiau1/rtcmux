@@ -4,9 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::mux::{IncomingUdp, StreamMux};
 use crate::wire::TargetAddr;
@@ -35,6 +35,56 @@ pub async fn run_socks5_server(
     run_socks5_server_with_options(listen_addr, mux, udp_rx, Socks5Options::default(), None, rx).await
 }
 
+async fn bind_listener_with_fallback(listen_addr: &str) -> Result<TcpListener> {
+    let parsed: SocketAddr = listen_addr
+        .parse()
+        .with_context(|| format!("invalid listen addr {listen_addr}"))?;
+
+    let try_bind = |addr: SocketAddr| -> std::io::Result<TcpListener> {
+        let sock = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        let _ = sock.set_reuseaddr(true);
+        sock.bind(addr)?;
+        sock.listen(1024)
+    };
+
+    match try_bind(parsed) {
+        Ok(l) => return Ok(l),
+        Err(e)
+            if (e.kind() == std::io::ErrorKind::AddrInUse
+                || e.kind() == std::io::ErrorKind::PermissionDenied)
+                && parsed.port() > 0 =>
+        {
+            let base = parsed.port();
+            let mut candidates: Vec<u16> = (1u16..=10)
+                .filter_map(|o| base.checked_add(o))
+                .collect();
+            for p in 10808u16..=10818 {
+                if p != base && !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+            for p in candidates {
+                let alt = SocketAddr::new(parsed.ip(), p);
+                if let Ok(l) = try_bind(alt) {
+                    warn!(requested = base, bound = p, "requested SOCKS5 port unavailable, using fallback");
+                    return Ok(l);
+                }
+            }
+            let ephem = SocketAddr::new(parsed.ip(), 0);
+            if let Ok(l) = try_bind(ephem) {
+                let bound_p = l.local_addr().map(|a| a.port()).unwrap_or(0);
+                warn!(requested = base, bound = bound_p, "requested SOCKS5 port unavailable, using ephemeral");
+                return Ok(l);
+            }
+            return Err(anyhow::Error::new(e)).with_context(|| format!("bind socks5 {listen_addr}"));
+        }
+        Err(e) => return Err(anyhow::Error::new(e)).with_context(|| format!("bind socks5 {listen_addr}")),
+    }
+}
+
 pub async fn run_socks5_server_with_options(
     listen_addr: &str,
     mux: Arc<StreamMux>,
@@ -43,10 +93,7 @@ pub async fn run_socks5_server_with_options(
     bound_tx: Option<oneshot::Sender<Result<SocketAddr>>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let listener = match TcpListener::bind(listen_addr)
-        .await
-        .with_context(|| format!("bind socks5 {listen_addr}"))
-    {
+    let listener = match bind_listener_with_fallback(listen_addr).await {
         Ok(l) => {
             if let Some(tx) = bound_tx {
                 let _ = tx.send(l.local_addr().map_err(anyhow::Error::from));
@@ -55,7 +102,7 @@ pub async fn run_socks5_server_with_options(
         }
         Err(err) => {
             if let Some(tx) = bound_tx {
-                let _ = tx.send(Err(anyhow::anyhow!("{err}")));
+                let _ = tx.send(Err(anyhow::anyhow!("{err:#}")));
             }
             return Err(err);
         }
