@@ -5,27 +5,69 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tracing::{debug, info};
 
 use crate::mux::{IncomingUdp, StreamMux};
 use crate::wire::TargetAddr;
 
+#[derive(Debug, Clone, Copy)]
+pub struct Socks5Options {
+    pub allow_quic: bool,
+    pub allow_ipv6: bool,
+}
+
+impl Default for Socks5Options {
+    fn default() -> Self {
+        Self {
+            allow_quic: true,
+            allow_ipv6: true,
+        }
+    }
+}
+
 pub async fn run_socks5_server(
     listen_addr: &str,
     mux: Arc<StreamMux>,
-    mut udp_rx: mpsc::Receiver<IncomingUdp>,
+    udp_rx: mpsc::Receiver<IncomingUdp>,
 ) -> Result<()> {
-    let listener = TcpListener::bind(listen_addr)
+    let (_tx, rx) = watch::channel(false);
+    run_socks5_server_with_options(listen_addr, mux, udp_rx, Socks5Options::default(), None, rx).await
+}
+
+pub async fn run_socks5_server_with_options(
+    listen_addr: &str,
+    mux: Arc<StreamMux>,
+    mut udp_rx: mpsc::Receiver<IncomingUdp>,
+    options: Socks5Options,
+    bound_tx: Option<oneshot::Sender<Result<SocketAddr>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let listener = match TcpListener::bind(listen_addr)
         .await
-        .with_context(|| format!("bind socks5 {listen_addr}"))?;
-    info!(addr = listen_addr, "SOCKS5 client proxy listening (TCP + UDP)");
+        .with_context(|| format!("bind socks5 {listen_addr}"))
+    {
+        Ok(l) => {
+            if let Some(tx) = bound_tx {
+                let _ = tx.send(l.local_addr().map_err(anyhow::Error::from));
+            }
+            l
+        }
+        Err(err) => {
+            if let Some(tx) = bound_tx {
+                let _ = tx.send(Err(anyhow::anyhow!("{err}")));
+            }
+            return Err(err);
+        }
+    };
+    let bound = listener.local_addr().ok();
+    info!(addr = ?bound, quic = options.allow_quic, ipv6 = options.allow_ipv6, "SOCKS5 client proxy listening (TCP + UDP)");
 
     let udp_flows: Arc<Mutex<HashMap<u32, (Arc<UdpSocket>, SocketAddr)>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let next_flow_id = Arc::new(AtomicU32::new(1));
 
-    {
+    let udp_task = {
         let flows = Arc::clone(&udp_flows);
         tokio::spawn(async move {
             while let Some(pkt) = udp_rx.recv().await {
@@ -35,21 +77,33 @@ pub async fn run_socks5_server(
                     let _ = sock.send_to(&wire, client_addr).await;
                 }
             }
-        });
-    }
+        })
+    };
 
     loop {
-        let (stream, peer) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
-        let mux = Arc::clone(&mux);
-        let udp_flows = Arc::clone(&udp_flows);
-        let next_flow_id = Arc::clone(&next_flow_id);
-        tokio::spawn(async move {
-            if let Err(err) = handle_socks5_conn(stream, mux, udp_flows, next_flow_id).await {
-                debug!(%peer, error = %err, "socks5 connection ended");
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
             }
-        });
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted?;
+                let _ = stream.set_nodelay(true);
+                let mux = Arc::clone(&mux);
+                let udp_flows = Arc::clone(&udp_flows);
+                let next_flow_id = Arc::clone(&next_flow_id);
+                tokio::spawn(async move {
+                    if let Err(err) = handle_socks5_conn(stream, mux, udp_flows, next_flow_id, options).await {
+                        debug!(%peer, error = %err, "socks5 connection ended");
+                    }
+                });
+            }
+        }
     }
+
+    udp_task.abort();
+    Ok(())
 }
 
 async fn handle_socks5_conn(
@@ -57,8 +111,8 @@ async fn handle_socks5_conn(
     mux: Arc<StreamMux>,
     udp_flows: Arc<Mutex<HashMap<u32, (Arc<UdpSocket>, SocketAddr)>>>,
     next_flow_id: Arc<AtomicU32>,
+    options: Socks5Options,
 ) -> Result<()> {
-
     let mut head = [0u8; 2];
     tcp.read_exact(&mut head).await?;
     if head[0] != 5 {
@@ -81,8 +135,8 @@ async fn handle_socks5_conn(
     let target = read_socks5_addr(&mut tcp, req[3]).await?;
 
     match cmd {
-        1 => handle_tcp_connect(tcp, target, mux).await,
-        3 => handle_udp_associate(tcp, mux, udp_flows, next_flow_id).await,
+        1 => handle_tcp_connect(tcp, target, mux, options).await,
+        3 => handle_udp_associate(tcp, mux, udp_flows, next_flow_id, options).await,
         _ => {
             tcp.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             bail!("unsupported socks5 command {cmd}");
@@ -90,7 +144,16 @@ async fn handle_socks5_conn(
     }
 }
 
-async fn handle_tcp_connect(mut tcp: TcpStream, target: TargetAddr, mux: Arc<StreamMux>) -> Result<()> {
+async fn handle_tcp_connect(
+    mut tcp: TcpStream,
+    target: TargetAddr,
+    mux: Arc<StreamMux>,
+    options: Socks5Options,
+) -> Result<()> {
+    if !options.allow_ipv6 && matches!(target, TargetAddr::Ipv6(_, _)) {
+        let _ = tcp.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        return Ok(());
+    }
     let mut mstream = match mux.open_stream(target).await {
         Ok(s) => s,
         Err(err) => {
@@ -149,6 +212,7 @@ async fn handle_udp_associate(
     mux: Arc<StreamMux>,
     udp_flows: Arc<Mutex<HashMap<u32, (Arc<UdpSocket>, SocketAddr)>>>,
     next_flow_id: Arc<AtomicU32>,
+    options: Socks5Options,
 ) -> Result<()> {
     let bind_ip = tcp
         .local_addr()
@@ -180,6 +244,12 @@ async fn handle_udp_associate(
         let mut buf = vec![0u8; 4096];
         while let Ok((n, src)) = udp_read.recv_from(&mut buf).await {
             if let Ok((target, payload)) = decode_socks5_udp(&buf[..n]) {
+                if !options.allow_quic && target.port() == 443 {
+                    continue;
+                }
+                if !options.allow_ipv6 && matches!(target, TargetAddr::Ipv6(_, _)) {
+                    continue;
+                }
                 flows_clone
                     .lock()
                     .await

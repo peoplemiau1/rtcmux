@@ -3,6 +3,7 @@ pub mod config;
 pub mod crypto;
 pub mod egress;
 pub mod fec;
+pub mod ffi;
 pub mod multipath;
 pub mod mux;
 pub mod server;

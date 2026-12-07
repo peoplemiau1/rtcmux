@@ -59,6 +59,7 @@ public final class TunnelEngine {
     private final ShareLink link;
     private final Crypto crypto;
     private final boolean allowQuic;
+    private final boolean allowIpv6;
     private final List<KtalkLeg> legs = new ArrayList<>();
     private final ConcurrentHashMap<Integer, StreamState> streams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, UdpRelay> udpRelays = new ConcurrentHashMap<>();
@@ -95,13 +96,18 @@ public final class TunnelEngine {
     private int socksPort;
 
     public TunnelEngine(ShareLink link) {
-        this(link, 6, true);
+        this(link, 6, true, true);
     }
 
     public TunnelEngine(ShareLink link, int laneCount, boolean allowQuic) {
+        this(link, laneCount, allowQuic, true);
+    }
+
+    public TunnelEngine(ShareLink link, int laneCount, boolean allowQuic, boolean allowIpv6) {
         this.link = link;
         this.crypto = new Crypto(link.psk);
         this.allowQuic = allowQuic;
+        this.allowIpv6 = allowIpv6;
         int lanes = Math.max(2, Math.min(8, laneCount));
         KtalkLeg.PacketCallback cb = new KtalkLeg.PacketCallback() {
             @Override
@@ -787,7 +793,7 @@ public final class TunnelEngine {
 
             if (cmd == 1) {
                 if ((atyp == 1 && isPrivateLanIpv4(targetEncoded))
-                        || (atyp == 4 && isBlockedIpv6Target(targetEncoded))) {
+                        || (atyp == 4 && (!allowIpv6 || isBlockedIpv6Target(targetEncoded)))) {
 
                     out.write(new byte[]{5, 4, 0, 1, 0, 0, 0, 0, 0, 0});
                     out.flush();
@@ -998,6 +1004,7 @@ public final class TunnelEngine {
                         continue;
                     }
 
+                    if (!allowIpv6 && atyp == 4) continue;
                     if (!allowQuic && dstPort == 443) continue;
                     clientAddr = dp.getSocketAddress();
                     int bodyLen = len - 3;

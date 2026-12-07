@@ -12,7 +12,12 @@ import android.os.ParcelFileDescriptor;
 import hev.htproxy.TProxyService;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -28,6 +33,13 @@ public final class RtcmuxVpnService extends VpnService {
     public static final String EXTRA_VPN_MODE = "vpn_mode";
     public static final String EXTRA_LANES = "lanes";
     public static final String EXTRA_QUIC = "quic";
+    public static final String EXTRA_IPV6 = "ipv6";
+    public static final String EXTRA_MTU = "mtu";
+    public static final String EXTRA_SOCKS_PORT = "socks_port";
+    public static final String EXTRA_DNS_V4_1 = "dns_v4_1";
+    public static final String EXTRA_DNS_V4_2 = "dns_v4_2";
+    public static final String EXTRA_DNS_V6 = "dns_v6";
+    public static final String EXTRA_BYPASS_APPS = "bypass_apps";
 
     public enum State { OFFLINE, CONNECTING, CONNECTED }
 
@@ -94,11 +106,20 @@ public final class RtcmuxVpnService extends VpnService {
             final boolean vpnMode = intent.getBooleanExtra(EXTRA_VPN_MODE, true);
             final int lanes = intent.getIntExtra(EXTRA_LANES, 6);
             final boolean allowQuic = intent.getBooleanExtra(EXTRA_QUIC, false);
+            final boolean allowIpv6 = intent.getBooleanExtra(EXTRA_IPV6, true);
+            final int mtu = intent.getIntExtra(EXTRA_MTU, 1500);
+            final int customSocksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 1080);
+            final String dnsV4Primary = intent.getStringExtra(EXTRA_DNS_V4_1);
+            final String dnsV4Secondary = intent.getStringExtra(EXTRA_DNS_V4_2);
+            final String dnsV6 = intent.getStringExtra(EXTRA_DNS_V6);
+            final ArrayList<String> bypassApps = intent.getStringArrayListExtra(EXTRA_BYPASS_APPS);
             activeVpnMode = vpnMode;
             currentState = State.CONNECTING;
 
             startForegroundCompat(buildNotification("Connecting..."));
-            serviceExec.execute(() -> startTunnelLocked(gen, rawLink, vpnMode, lanes, allowQuic));
+            serviceExec.execute(() -> startTunnelLocked(
+                    gen, rawLink, vpnMode, lanes, allowQuic, allowIpv6, mtu, customSocksPort,
+                    dnsV4Primary, dnsV4Secondary, dnsV6, bypassApps));
             return START_STICKY;
         }
         return START_NOT_STICKY;
@@ -132,7 +153,39 @@ public final class RtcmuxVpnService extends VpnService {
         super.onDestroy();
     }
 
-    private void startTunnelLocked(int gen, String rawLink, boolean vpnMode, int lanes, boolean allowQuic) {
+    private static boolean isValidNumericIp(String s, boolean expectV6) {
+        if (s == null) return false;
+        String t = s.trim();
+        if (t.isEmpty()) return false;
+        if (expectV6 && !t.contains(":")) return false;
+        if (!expectV6 && !t.contains(".")) return false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || c == '.' || c == ':'
+                    || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        try {
+            InetAddress addr = InetAddress.getByName(t);
+            return expectV6 ? (addr instanceof Inet6Address) : (addr instanceof Inet4Address);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void startTunnelLocked(
+            int gen,
+            String rawLink,
+            boolean vpnMode,
+            int lanes,
+            boolean allowQuic,
+            boolean allowIpv6,
+            int mtu,
+            int customSocksPort,
+            String dnsV4Primary,
+            String dnsV4Secondary,
+            String dnsV6,
+            List<String> bypassApps) {
         synchronized (lifecycleLock) {
             stopTunnelCore();
             if (sessionGen.get() != gen) {
@@ -145,14 +198,23 @@ public final class RtcmuxVpnService extends VpnService {
                 activeLabel = link.label;
                 currentState = State.CONNECTING;
 
+                int safeMtu = (mtu >= 1280 && mtu <= 1500) ? mtu : 1500;
+                int safeSocksPort = (customSocksPort >= 1024 && customSocksPort <= 65535) ? customSocksPort : 1080;
+                String d1 = isValidNumericIp(dnsV4Primary, false) ? dnsV4Primary.trim() : "1.1.1.1";
+                String d2 = isValidNumericIp(dnsV4Secondary, false) ? dnsV4Secondary.trim() : "";
+                String d6 = (allowIpv6 && isValidNumericIp(dnsV6, true)) ? dnsV6.trim() : "";
+
                 updateNotification("Connecting - " + link.shortSummary());
                 LogBus.info("Starting RTCMUX (" + (vpnMode ? "VPN" : "SOCKS5")
-                        + ", " + lanes + " lanes, QUIC=" + (allowQuic ? "ON" : "OFF")
+                        + ", " + lanes + "L, DNS=" + d1
+                        + ", MTU=" + safeMtu
+                        + ", IPv6=" + (allowIpv6 ? "ON" : "OFF")
+                        + ", QUIC=" + (allowQuic ? "ON" : "OFF")
                         + ") -> " + link.shortSummary());
 
-                TunnelEngine engine = new TunnelEngine(link, lanes, allowQuic);
+                TunnelEngine engine = new TunnelEngine(link, lanes, allowQuic, allowIpv6);
 
-                int socksPort = vpnMode ? 0 : 1080;
+                int socksPort = vpnMode ? 0 : safeSocksPort;
                 int boundPort = engine.start("127.0.0.1", socksPort);
                 activeEngine = engine;
 
@@ -166,39 +228,61 @@ public final class RtcmuxVpnService extends VpnService {
                     VpnService.Builder builder = new VpnService.Builder()
                             .setBlocking(false)
                             .setSession("RTCMUX")
-                            .setMtu(1500)
+                            .setMtu(safeMtu)
                             .addAddress("198.18.0.1", 32)
                             .addRoute("0.0.0.0", 0)
-                            .addAddress("fc00::1", 128)
-                            .addRoute("::", 0)
-                            .addDnsServer("1.1.1.1")
-                            .addDnsServer("8.8.8.8")
-                            .addDnsServer("2606:4700:4700::1111");
+                            .addDnsServer(d1);
+                    if (!d2.isEmpty() && !d2.equals(d1)) {
+                        builder.addDnsServer(d2);
+                    }
+                    if (allowIpv6) {
+                        builder.addAddress("fc00::1", 128);
+                        builder.addRoute("::", 0);
+                        if (!d6.isEmpty()) {
+                            builder.addDnsServer(d6);
+                        }
+                    }
                     try {
                         builder.addDisallowedApplication(getPackageName());
                     } catch (Exception e) {
                         LogBus.warn("Could not exclude self from VPN: " + e.getMessage());
+                    }
+                    if (bypassApps != null && !bypassApps.isEmpty()) {
+                        int excluded = 0;
+                        for (String pkg : bypassApps) {
+                            if (pkg == null || pkg.isEmpty() || pkg.equals(getPackageName())) continue;
+                            try {
+                                builder.addDisallowedApplication(pkg);
+                                excluded++;
+                            } catch (Exception ignored) {}
+                        }
+                        if (excluded > 0) {
+                            LogBus.info("Bypassing " + excluded + " app(s)");
+                        }
                     }
                     tunFd = builder.establish();
                     if (tunFd == null) {
                         throw new IllegalStateException("VpnService.establish() returned null (grant VPN permission)");
                     }
                     File cfgFile = new File(getCacheDir(), "tproxy.yml");
-                    String yaml = "misc:\n"
-                            + "  task-stack-size: 81920\n"
-                            + "  connect-timeout: 10000\n"
-                            + "  read-write-timeout: 300000\n"
-                            + "tunnel:\n"
-                            + "  mtu: 1500\n"
-                            + "  ipv4: 198.18.0.1\n"
-                            + "  ipv6: 'fc00::1'\n"
-                            + "  icmp: 'reply'\n"
-                            + "socks5:\n"
-                            + "  port: " + boundPort + "\n"
-                            + "  address: '127.0.0.1'\n"
-                            + "  udp: 'udp'\n";
+                    StringBuilder yaml = new StringBuilder();
+                    yaml.append("misc:\n")
+                            .append("  task-stack-size: 81920\n")
+                            .append("  connect-timeout: 10000\n")
+                            .append("  read-write-timeout: 300000\n")
+                            .append("tunnel:\n")
+                            .append("  mtu: ").append(safeMtu).append("\n")
+                            .append("  ipv4: 198.18.0.1\n");
+                    if (allowIpv6) {
+                        yaml.append("  ipv6: 'fc00::1'\n");
+                    }
+                    yaml.append("  icmp: 'reply'\n")
+                            .append("socks5:\n")
+                            .append("  port: ").append(boundPort).append("\n")
+                            .append("  address: '127.0.0.1'\n")
+                            .append("  udp: 'udp'\n");
                     try (FileOutputStream fos = new FileOutputStream(cfgFile)) {
-                        fos.write(yaml.getBytes(StandardCharsets.UTF_8));
+                        fos.write(yaml.toString().getBytes(StandardCharsets.UTF_8));
                     }
                     boolean ok = TProxyService.TProxyStartService(cfgFile.getAbsolutePath(), tunFd.getFd());
                     if (!ok) {

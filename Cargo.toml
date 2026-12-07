@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Multipath + Adaptive FEC censorship-resistant tunnel over Kontur.Talk (Colibri-WS) and pluggable carriers"
 
+[lib]
+name = "rtcmux"
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
@@ -28,7 +32,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-webrtc = "0.14"
 
 [profile.release]
 opt-level = 3

@@ -4,6 +4,11 @@ android/libs/extracted/
 android/*.apk
 android/*.idsig
 android/*.jks
+ios/build/
+ios/Rtcmux.xcodeproj/
+ios/RtcmuxCore/lib/*.a
+ios/*.ipa
+ios/RtcmuxApp/Info.plist
 clients/__pycache__/
 *.pyc
 .DS_Store

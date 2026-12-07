@@ -1,0 +1,5 @@
+module RtcmuxCore {
+    header "rtcmux.h"
+    link "rtcmux"
+    export *
+}

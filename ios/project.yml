@@ -1,0 +1,58 @@
+name: Rtcmux
+options:
+  bundleIdPrefix: ru.rtcmux
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+targets:
+  Rtcmux:
+    type: application
+    platform: iOS
+    sources:
+      - path: RtcmuxApp
+      - path: Assets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ru.rtcmux.ios
+        PRODUCT_NAME: Rtcmux
+        MARKETING_VERSION: "1.0.16"
+        CURRENT_PROJECT_VERSION: "17"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/RtcmuxCore/include"
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/RtcmuxCore/include"
+        LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/RtcmuxCore/lib"
+        OTHER_LDFLAGS:
+          - "-lrtcmux"
+          - "-lresolv"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "Foundation"
+          - "-framework"
+          - "SystemConfiguration"
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    info:
+      path: RtcmuxApp/Info.plist
+      properties:
+        CFBundleDisplayName: RTCMUX
+        CFBundleShortVersionString: "1.0.16"
+        CFBundleVersion: "17"
+        LSRequiresIPhoneOS: true
+        UIUserInterfaceStyle: Dark
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UIViewControllerBasedStatusBarAppearance: false
+        UILaunchScreen:
+          UIColorName: LaunchBg
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSLocalNetworkUsageDescription: "RTCMUX runs a local SOCKS5 proxy server on your device."
+        CFBundleURLTypes:
+          - CFBundleURLName: ru.rtcmux.ios
+            CFBundleURLSchemes:
+              - rtcmux

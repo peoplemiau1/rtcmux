@@ -13,6 +13,10 @@ build_android() {
   bash "$ROOT/android/build.sh"
 }
 
+build_ios() {
+  bash "$ROOT/ios/build.sh"
+}
+
 run_tests() {
   (cd "$ROOT" && cargo test)
 }
@@ -26,7 +30,7 @@ install_server() {
 }
 
 clean_artifacts() {
-  rm -rf "$ROOT/target" "$ROOT/android/build" "$ROOT/clients/__pycache__"
+  rm -rf "$ROOT/target" "$ROOT/android/build" "$ROOT/ios/build" "$ROOT/clients/__pycache__"
 }
 
 case "$TARGET" in
@@ -35,6 +39,9 @@ case "$TARGET" in
     ;;
   android)
     build_android
+    ;;
+  ios)
+    build_ios
     ;;
   test)
     run_tests
@@ -51,7 +58,7 @@ case "$TARGET" in
     build_android
     ;;
   *)
-    echo "Usage: $0 {all|server|android|test|install|clean}" >&2
+    echo "Usage: $0 {all|server|android|ios|test|install|clean}" >&2
     exit 1
     ;;
 esac
