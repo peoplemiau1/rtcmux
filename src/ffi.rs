@@ -377,6 +377,23 @@ pub extern "C" fn rtcmux_start(
 
     let rt = runtime();
     let started = rt.block_on(async move {
+        #[cfg(target_os = "ios")]
+        {
+            if let Some(phys) = crate::ios_bypass::resolve_physical_interface() {
+                push_log(
+                    "INF",
+                    &format!("Direct bypass via {} (if={})", phys.name, phys.index),
+                );
+            }
+            for leg in &cfg.legs {
+                if let LegConfig::Ktalk { room_url, .. } = leg {
+                    if let Ok(parsed) = crate::carrier::ktalk::parse_room_url(room_url) {
+                        crate::ios_bypass::prewarm_host(&parsed.host).await;
+                    }
+                }
+            }
+        }
+
         let crypto = Arc::new(SessionCrypto::new(&psk, Role::Client));
         let single_ktalk =
             cfg.legs.len() == 1 && matches!(cfg.legs[0], LegConfig::Ktalk { .. });
@@ -630,6 +647,12 @@ pub extern "C" fn rtcmux_clear_logs() {
     if let Ok(mut guard) = logs_lock().lock() {
         guard.pending.clear();
     }
+}
+
+#[no_mangle]
+pub extern "C" fn rtcmux_set_outbound_interface(ifname_cstr: *const c_char, ifindex: u32) {
+    let name = read_cstr(ifname_cstr).unwrap_or_default();
+    crate::ios_bypass::set_hint_interface(&name, ifindex);
 }
 
 #[no_mangle]

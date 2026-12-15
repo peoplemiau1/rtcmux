@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod egress;
 pub mod fec;
 pub mod ffi;
+pub mod ios_bypass;
 pub mod multipath;
 pub mod mux;
 pub mod server;

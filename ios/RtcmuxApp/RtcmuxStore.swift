@@ -40,6 +40,7 @@ final class RtcmuxStore: ObservableObject {
     private let defaults = UserDefaults.standard
     private let ctlQueue = DispatchQueue(label: "ru.rtcmux.ctl")
     private let bgAudio = BackgroundAudioKeepAlive()
+    private let netMonitor = PhysicalInterfaceMonitor()
     private var timer: Timer?
     private var isInBackground = false
     private var sessionGen: Int = 0
@@ -80,6 +81,11 @@ final class RtcmuxStore: ObservableObject {
         bgAudio.onLog = { [weak self] level, msg in
             self?.appendLocalLog(level: level, text: msg)
         }
+        netMonitor.onInterfaceChange = { [weak self] name, idx in
+            guard let self = self, self.state != .offline else { return }
+            self.appendLocalLog(level: "INF", text: "Direct interface: \(name) (if=\(idx))")
+        }
+        netMonitor.start()
         observeLifecycle()
         startPolling()
     }
@@ -87,6 +93,7 @@ final class RtcmuxStore: ObservableObject {
     deinit {
         timer?.invalidate()
         bgAudio.stop()
+        netMonitor.stop()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -120,7 +127,7 @@ final class RtcmuxStore: ObservableObject {
     }
 
     var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.18"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.19"
     }
 
     func showToast(_ msg: String) {

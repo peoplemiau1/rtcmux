@@ -41,6 +41,7 @@ void rtcmux_get_stats(RtcmuxStats *out);
 size_t rtcmux_poll_logs(char *out_buf, size_t cap);
 void rtcmux_clear_logs(void);
 size_t rtcmux_last_error(char *out_buf, size_t cap);
+void rtcmux_set_outbound_interface(const char *ifname_cstr, uint32_t ifindex);
 
 #ifdef __cplusplus
 }

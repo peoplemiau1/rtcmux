@@ -20,6 +20,7 @@ crc32fast = "1"
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
+libc = "0.2"
 rand = "0.8"
 reed-solomon-erasure = "6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }

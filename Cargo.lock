@@ -1284,6 +1284,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "libc",
  "rand 0.8.8",
  "reed-solomon-erasure",
  "reqwest",

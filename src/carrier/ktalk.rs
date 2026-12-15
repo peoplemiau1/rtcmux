@@ -343,11 +343,8 @@ async fn supervisor_loop(
     lo_rx: mpsc::Receiver<Vec<u8>>,
     rx_tx: mpsc::Sender<Vec<u8>>,
 ) {
-    let http = match reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(15))
-        .build()
-    {
+    #[cfg(not(target_os = "ios"))]
+    let http = match crate::ios_bypass::build_http_client(USER_AGENT) {
         Ok(c) => c,
         Err(e) => {
             warn!(leg = %name, err = %e, "ktalk failed to build HTTP client");
@@ -361,6 +358,15 @@ async fn supervisor_loop(
     let mut backoff = Duration::from_secs(1);
 
     while !shutdown.load(Ordering::Relaxed) {
+        #[cfg(target_os = "ios")]
+        let http = match crate::ios_bypass::build_http_client(USER_AGENT) {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(leg = %name, err = %e, "ktalk failed to build iOS bypass HTTP client");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
         let start = Instant::now();
         let planned_rotate = match run_session(
             &name,
@@ -519,7 +525,7 @@ async fn run_session(
 
     let (xmpp_ws, _) = tokio::time::timeout(
         Duration::from_secs(12),
-        tokio_tungstenite::connect_async(ws_req),
+        crate::ios_bypass::connect_ws(ws_req),
     )
     .await
     .context("xmpp websocket connect timeout")?
@@ -792,7 +798,7 @@ async fn run_colibri_ws(
 
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(12),
-        tokio_tungstenite::connect_async(req),
+        crate::ios_bypass::connect_ws(req),
     )
     .await
     .context("colibri-ws connect timeout")?
@@ -1557,7 +1563,7 @@ async fn run_hub_session(
 
     let (xmpp_ws, _) = tokio::time::timeout(
         Duration::from_secs(12),
-        tokio_tungstenite::connect_async(ws_req),
+        crate::ios_bypass::connect_ws(ws_req),
     )
     .await
     .context("xmpp websocket connect timeout")?
@@ -1809,7 +1815,7 @@ async fn run_hub_colibri_ws(
 
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(12),
-        tokio_tungstenite::connect_async(req),
+        crate::ios_bypass::connect_ws(req),
     )
     .await
     .context("colibri-ws connect timeout")?
