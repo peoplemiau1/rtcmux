@@ -15,8 +15,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ru.rtcmux.ios
         PRODUCT_NAME: Rtcmux
-        MARKETING_VERSION: "1.0.17"
-        CURRENT_PROJECT_VERSION: "18"
+        MARKETING_VERSION: "1.0.18"
+        CURRENT_PROJECT_VERSION: "19"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         IPHONEOS_DEPLOYMENT_TARGET: "15.0"
@@ -41,8 +41,8 @@ targets:
       path: RtcmuxApp/Info.plist
       properties:
         CFBundleDisplayName: RTCMUX
-        CFBundleShortVersionString: "1.0.17"
-        CFBundleVersion: "18"
+        CFBundleShortVersionString: "1.0.18"
+        CFBundleVersion: "19"
         LSRequiresIPhoneOS: true
         UIUserInterfaceStyle: Dark
         UIStatusBarStyle: UIStatusBarStyleLightContent
@@ -51,6 +51,8 @@ targets:
           UIColorName: LaunchBg
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - audio
         NSLocalNetworkUsageDescription: "RTCMUX runs a local SOCKS5 proxy server on your device."
         CFBundleURLTypes:
           - CFBundleURLName: ru.rtcmux.ios

@@ -35,11 +35,13 @@ final class RtcmuxStore: ObservableObject {
     private static let keyIpv6 = "allow_ipv6"
     private static let keySocksPort = "socks_port"
     private static let keyLanBind = "lan_bind"
-    private static let keyKeepAwake = "keep_awake"
+    private static let keyBackgroundKeepAlive = "bg_audio_keepalive"
 
     private let defaults = UserDefaults.standard
     private let ctlQueue = DispatchQueue(label: "ru.rtcmux.ctl")
+    private let bgAudio = BackgroundAudioKeepAlive()
     private var timer: Timer?
+    private var isInBackground = false
     private var sessionGen: Int = 0
     private var prevRx: UInt64 = 0
     private var prevTx: UInt64 = 0
@@ -59,7 +61,7 @@ final class RtcmuxStore: ObservableObject {
     @Published var ipv6Enabled: Bool = true
     @Published var socksPort: Int = 10808
     @Published var lanBind: Bool = false
-    @Published var keepAwake: Bool = true
+    @Published var backgroundKeepAlive: Bool = true
 
     @Published var state: TunnelState = .offline
     @Published var upLegs: Int = 0
@@ -75,11 +77,17 @@ final class RtcmuxStore: ObservableObject {
 
     init() {
         loadPrefs()
+        bgAudio.onLog = { [weak self] level, msg in
+            self?.appendLocalLog(level: level, text: msg)
+        }
+        observeLifecycle()
         startPolling()
     }
 
     deinit {
         timer?.invalidate()
+        bgAudio.stop()
+        NotificationCenter.default.removeObserver(self)
     }
 
     var selectedProfile: ProfileEntry? {
@@ -99,17 +107,20 @@ final class RtcmuxStore: ObservableObject {
 
     var configSummary: String {
         var parts = ["\(laneCount)L", displayEndpoint]
+        if backgroundKeepAlive {
+            parts.append("BG")
+        }
         if ipv6Enabled {
             parts.append("V6")
         }
         if quicEnabled {
             parts.append("QUIC")
         }
-        return parts.joined(separator: "  ")
+        return parts.joined(separator: " · ")
     }
 
     var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.16"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.18"
     }
 
     func showToast(_ msg: String) {
@@ -204,7 +215,7 @@ final class RtcmuxStore: ObservableObject {
         state = .connecting
         durationText = "CONNECTING"
         activePort = socksPort
-        updateIdleTimer()
+        syncBackgroundKeepAlive()
 
         let link = entry.link
         let bind = bindHost
@@ -233,7 +244,7 @@ final class RtcmuxStore: ObservableObject {
                 if bound <= 0 {
                     self.state = .offline
                     self.durationText = ""
-                    self.updateIdleTimer()
+                    self.syncBackgroundKeepAlive()
                     self.showToast(errText.isEmpty ? "Start failed" : errText)
                 } else {
                     self.activePort = Int(bound)
@@ -252,7 +263,7 @@ final class RtcmuxStore: ObservableObject {
         txRate = 0
         activityLevel = 0
         durationText = ""
-        updateIdleTimer()
+        syncBackgroundKeepAlive()
 
         ctlQueue.async { [weak self] in
             rtcmux_stop()
@@ -268,15 +279,15 @@ final class RtcmuxStore: ObservableObject {
         ipv6Enabled = true
         socksPort = 10808
         lanBind = false
-        keepAwake = true
+        backgroundKeepAlive = true
         savePrefs()
-        updateIdleTimer()
+        syncBackgroundKeepAlive()
         showToast("Defaults restored")
     }
 
     func saveSettings() {
         savePrefs()
-        updateIdleTimer()
+        syncBackgroundKeepAlive()
     }
 
     func copyLogs() {
@@ -290,11 +301,44 @@ final class RtcmuxStore: ObservableObject {
         logs.removeAll()
     }
 
-    private func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = keepAwake && (state != .offline)
+    private func syncBackgroundKeepAlive() {
+        if backgroundKeepAlive && state != .offline {
+            bgAudio.start()
+        } else {
+            bgAudio.stop()
+        }
+    }
+
+    private func observeLifecycle() {
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleDidEnterBackground() {
+        isInBackground = true
+        timer?.invalidate()
+        timer = nil
+    }
+
+    @objc private func handleWillEnterForeground() {
+        isInBackground = false
+        tick()
+        startPolling()
     }
 
     private func startPolling() {
+        guard !isInBackground, timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
             self?.tick()
         }
@@ -341,8 +385,8 @@ final class RtcmuxStore: ObservableObject {
             txRate = 0
             activityLevel = 0
             durationText = ""
+            syncBackgroundKeepAlive()
         }
-        updateIdleTimer()
     }
 
     private func drainNativeLogs() {
@@ -392,8 +436,8 @@ final class RtcmuxStore: ObservableObject {
         let storedPort = defaults.integer(forKey: Self.keySocksPort)
         socksPort = (storedPort >= 1024 && storedPort <= 65535) ? storedPort : 10808
         lanBind = defaults.bool(forKey: Self.keyLanBind)
-        if defaults.object(forKey: Self.keyKeepAwake) != nil {
-            keepAwake = defaults.bool(forKey: Self.keyKeepAwake)
+        if defaults.object(forKey: Self.keyBackgroundKeepAlive) != nil {
+            backgroundKeepAlive = defaults.bool(forKey: Self.keyBackgroundKeepAlive)
         }
         activePort = socksPort
     }
@@ -408,6 +452,6 @@ final class RtcmuxStore: ObservableObject {
         defaults.set(ipv6Enabled, forKey: Self.keyIpv6)
         defaults.set(socksPort, forKey: Self.keySocksPort)
         defaults.set(lanBind, forKey: Self.keyLanBind)
-        defaults.set(keepAwake, forKey: Self.keyKeepAwake)
+        defaults.set(backgroundKeepAlive, forKey: Self.keyBackgroundKeepAlive)
     }
 }

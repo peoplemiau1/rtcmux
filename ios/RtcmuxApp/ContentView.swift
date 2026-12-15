@@ -17,15 +17,12 @@ struct ContentView: View {
 
             if settingsVisible {
                 SettingsOverlayView(store: store) { dirty in
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        settingsVisible = false
-                    }
+                    settingsVisible = false
                     if dirty && store.state != .offline {
                         store.restartIfActive()
                         store.showToast("Applied")
                     }
                 }
-                .transition(.opacity)
                 .zIndex(10)
             }
 
