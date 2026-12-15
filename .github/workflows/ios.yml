@@ -25,7 +25,15 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+          rm -rf /tmp/xcodegen && unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          sudo mkdir -p /usr/local/bin /usr/local/share
+          sudo cp /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo chmod +x /usr/local/bin/xcodegen
+          sudo rm -rf /usr/local/share/xcodegen
+          sudo cp -R /tmp/xcodegen/xcodegen/share/xcodegen /usr/local/share/xcodegen
+          xcodegen --version
 
       - name: Setup Rust iOS target
         uses: dtolnay/rust-toolchain@stable
