@@ -10,6 +10,11 @@ import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.animation.ArgbEvaluator;
+import android.animation.ValueAnimator;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -29,8 +34,10 @@ import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -74,7 +81,7 @@ public final class MainActivity extends Activity implements LogBus.Listener {
             ProfileStore.DNS_CUSTOM
     };
     private static final String[] DNS_LABELS = {
-            "CLOUDFLARE", "GOOGLE", "ADGUARD", "QUAD9", "CUSTOM"
+            "CF", "Google", "AdGuard", "Quad9", "Custom"
     };
 
     private static final class AppItem {
@@ -108,12 +115,19 @@ public final class MainActivity extends Activity implements LogBus.Listener {
     private ScrollView logScroll;
     private boolean logsVisible = false;
 
-    private LinearLayout settingsOverlay;
+    private FrameLayout settingsOverlay;
+    private View settingsBackdrop;
+    private LinearLayout settingsSheet;
     private boolean settingsVisible = false;
+    private boolean settingsClosing = false;
     private boolean settingsDirty = false;
+    private boolean showDnsSection = false;
+    private boolean showAdvancedSection = false;
 
     private final TextView[] dnsPresetBtns = new TextView[DNS_KEYS.length];
-    private TextView dnsActiveReadout;
+    private TextView dnsSummaryText;
+    private TextView dnsChevron;
+    private LinearLayout dnsExpandBox;
     private LinearLayout customDnsBox;
     private EditText inputDnsV4Primary;
     private EditText inputDnsV4Secondary;
@@ -121,10 +135,15 @@ public final class MainActivity extends Activity implements LogBus.Listener {
 
     private final TextView[] laneBtns = new TextView[LANE_OPTIONS.length];
     private final TextView[] mtuBtns = new TextView[MTU_OPTIONS.length];
-    private TextView btnQuicToggle;
-    private TextView btnIpv6Toggle;
-    private TextView bypassCountBadge;
+    private MinimalSwitchView switchQuic;
+    private MinimalSwitchView switchIpv6;
+    private TextView bypassSummaryText;
+    private TextView advancedTitleText;
+    private TextView advancedSummaryText;
+    private TextView advancedChevron;
+    private LinearLayout advancedExpandBox;
     private EditText inputSocksPort;
+    private TextView btnResetSettings;
 
     private long prevRx = 0;
     private long prevTx = 0;
@@ -417,13 +436,44 @@ public final class MainActivity extends Activity implements LogBus.Listener {
         return root;
     }
 
-    private LinearLayout buildSettingsOverlay() {
-        LinearLayout overlay = new LinearLayout(this);
-        overlay.setOrientation(LinearLayout.VERTICAL);
-        overlay.setBackgroundColor(C_BG);
-        overlay.setClickable(true);
-        overlay.setFocusable(true);
-        overlay.setPadding(dp(18), dp(16), dp(18), dp(16));
+    private FrameLayout buildSettingsOverlay() {
+        FrameLayout root = new FrameLayout(this);
+        root.setClickable(true);
+        root.setFocusable(true);
+
+        settingsBackdrop = new View(this);
+        settingsBackdrop.setBackgroundColor(0xAD000000);
+        settingsBackdrop.setOnClickListener(v -> {
+            View focus = getCurrentFocus();
+            if (focus instanceof EditText) {
+                hideKeyboard();
+            } else {
+                closeSettings();
+            }
+        });
+        root.addView(settingsBackdrop, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        settingsSheet = new LinearLayout(this);
+        settingsSheet.setOrientation(LinearLayout.VERTICAL);
+        settingsSheet.setClickable(true);
+        settingsSheet.setFocusable(true);
+        settingsSheet.setPadding(dp(20), 0, dp(20), 0);
+        settingsSheet.setBackground(pillBg(0xFF0C0C0C, 0x17FFFFFF, 26));
+
+        LinearLayout dragHeader = new LinearLayout(this);
+        dragHeader.setOrientation(LinearLayout.VERTICAL);
+
+        View grabber = new View(this);
+        GradientDrawable grabBg = new GradientDrawable();
+        grabBg.setColor(0x2EFFFFFF);
+        grabBg.setCornerRadius(dp(2));
+        grabber.setBackground(grabBg);
+        LinearLayout.LayoutParams grabLp = new LinearLayout.LayoutParams(dp(34), dp(3.5f));
+        grabLp.gravity = Gravity.CENTER_HORIZONTAL;
+        grabLp.topMargin = dp(10);
+        grabLp.bottomMargin = dp(12);
+        dragHeader.addView(grabber, grabLp);
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
@@ -431,264 +481,392 @@ public final class MainActivity extends Activity implements LogBus.Listener {
 
         TextView title = new TextView(this);
         title.setText("SETTINGS");
-        title.setTextColor(C_WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        title.setLetterSpacing(0.24f);
+        title.setTextColor(C_MUTED);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        title.setLetterSpacing(0.22f);
         header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView btnDone = new TextView(this);
-        btnDone.setText("DONE");
-        btnDone.setTextColor(C_BG);
-        btnDone.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        btnDone.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        btnDone.setLetterSpacing(0.10f);
-        btnDone.setPadding(dp(16), dp(8), dp(16), dp(8));
-        btnDone.setBackground(pillBg(C_WHITE, C_WHITE, 18));
-        btnDone.setOnClickListener(v -> {
+        TextView btnClose = new TextView(this);
+        btnClose.setText("\u00D7");
+        btnClose.setTextColor(C_MUTED);
+        btnClose.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        btnClose.setGravity(Gravity.CENTER);
+        GradientDrawable closeBg = new GradientDrawable();
+        closeBg.setShape(GradientDrawable.OVAL);
+        closeBg.setColor(0x10FFFFFF);
+        btnClose.setBackground(closeBg);
+        btnClose.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             closeSettings();
         });
-        header.addView(btnDone);
+        header.addView(btnClose, new LinearLayout.LayoutParams(dp(28), dp(28)));
 
-        overlay.addView(header, lpMatchWrap(0, 0, 0, dp(10)));
+        dragHeader.addView(header, lpMatchWrap(0, 0, 0, dp(10)));
+        attachSheetDragDismiss(dragHeader);
+        settingsSheet.addView(dragHeader, lpMatchWrap(0, 0, 0, 0));
 
         ScrollView scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(0, dp(4), 0, dp(16));
 
-        content.addView(makeSectionLabel("DNS"), lpMatchWrap(dp(4), dp(6), 0, dp(8)));
+        // --- DNS collapsible row ---
+        LinearLayout dnsRow = new LinearLayout(this);
+        dnsRow.setOrientation(LinearLayout.HORIZONTAL);
+        dnsRow.setGravity(Gravity.CENTER_VERTICAL);
+        dnsRow.setMinimumHeight(dp(48));
 
-        LinearLayout dnsCard = makeSettingsCard();
+        TextView dnsTitle = new TextView(this);
+        dnsTitle.setText("DNS");
+        dnsTitle.setTextColor(C_WHITE);
+        dnsTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        dnsTitle.setTypeface(Typeface.SANS_SERIF);
+        dnsRow.addView(dnsTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        LinearLayout dnsRow1 = new LinearLayout(this);
-        dnsRow1.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 0; i < 3; i++) {
+        dnsSummaryText = new TextView(this);
+        dnsSummaryText.setTextColor(C_MUTED);
+        dnsSummaryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        dnsSummaryText.setTypeface(Typeface.MONOSPACE);
+        dnsSummaryText.setSingleLine(true);
+        dnsSummaryText.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams dnsSumLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dnsSumLp.rightMargin = dp(8);
+        dnsRow.addView(dnsSummaryText, dnsSumLp);
+
+        dnsChevron = makeChevron();
+        dnsRow.addView(dnsChevron);
+        dnsRow.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            hideKeyboard();
+            showDnsSection = !showDnsSection;
+            refreshExpandSections();
+        });
+        content.addView(dnsRow, lpMatchWrap(0, 0, 0, 0));
+
+        dnsExpandBox = new LinearLayout(this);
+        dnsExpandBox.setOrientation(LinearLayout.VERTICAL);
+        dnsExpandBox.setVisibility(View.GONE);
+        dnsExpandBox.setPadding(0, dp(2), 0, dp(10));
+
+        HorizontalScrollView dnsPresetScroll = new HorizontalScrollView(this);
+        dnsPresetScroll.setHorizontalScrollBarEnabled(false);
+        dnsPresetScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout dnsPresetRow = new LinearLayout(this);
+        dnsPresetRow.setOrientation(LinearLayout.HORIZONTAL);
+        dnsPresetRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < DNS_KEYS.length; i++) {
             final String key = DNS_KEYS[i];
-            TextView b = makeGridChoiceBtn(DNS_LABELS[i], v -> onSelectDnsPreset(key));
+            TextView b = makeMinimalChipBtn(DNS_LABELS[i], v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                onSelectDnsPreset(key);
+            });
             dnsPresetBtns[i] = b;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(28));
             if (i > 0) lp.leftMargin = dp(6);
-            dnsRow1.addView(b, lp);
+            dnsPresetRow.addView(b, lp);
         }
-        dnsCard.addView(dnsRow1, lpMatchWrap(0, 0, 0, dp(6)));
-
-        LinearLayout dnsRow2 = new LinearLayout(this);
-        dnsRow2.setOrientation(LinearLayout.HORIZONTAL);
-        for (int i = 3; i < DNS_KEYS.length; i++) {
-            final String key = DNS_KEYS[i];
-            TextView b = makeGridChoiceBtn(DNS_LABELS[i], v -> onSelectDnsPreset(key));
-            dnsPresetBtns[i] = b;
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), 1f);
-            if (i > 3) lp.leftMargin = dp(6);
-            dnsRow2.addView(b, lp);
-        }
-        dnsCard.addView(dnsRow2, lpMatchWrap(0, 0, 0, dp(10)));
-
-        dnsActiveReadout = new TextView(this);
-        dnsActiveReadout.setTextColor(C_MUTED);
-        dnsActiveReadout.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        dnsActiveReadout.setTypeface(Typeface.MONOSPACE);
-        dnsActiveReadout.setSingleLine(true);
-        dnsActiveReadout.setEllipsize(TextUtils.TruncateAt.END);
-        dnsCard.addView(dnsActiveReadout, lpMatchWrap(dp(2), 0, dp(2), 0));
+        dnsPresetScroll.addView(dnsPresetRow);
+        dnsExpandBox.addView(dnsPresetScroll, lpMatchWrap(0, 0, 0, 0));
 
         customDnsBox = new LinearLayout(this);
         customDnsBox.setOrientation(LinearLayout.VERTICAL);
         customDnsBox.setVisibility(View.GONE);
-        customDnsBox.addView(makeHairline(), lpMatchWrap(0, dp(12), 0, dp(10)));
+        customDnsBox.setPadding(0, dp(8), 0, 0);
 
-        inputDnsV4Primary = addFieldBlock(customDnsBox, "IPV4 PRIMARY", "1.1.1.1",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, false);
-        inputDnsV4Secondary = addFieldBlock(customDnsBox, "IPV4 SECONDARY", "1.0.0.1",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, true);
-        inputDnsV6 = addFieldBlock(customDnsBox, "IPV6", "2606:4700:4700::1111",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, true);
+        inputDnsV4Primary = addMinimalInlineInput(customDnsBox, "IPv4 primary", "1.1.1.1",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        inputDnsV4Secondary = addMinimalInlineInput(customDnsBox, "IPv4 secondary", "1.0.0.1",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        inputDnsV6 = addMinimalInlineInput(customDnsBox, "IPv6", "2606:4700:4700::1111",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        dnsExpandBox.addView(customDnsBox, lpMatchWrap(0, 0, 0, 0));
+        content.addView(dnsExpandBox, lpMatchWrap(0, 0, 0, 0));
 
-        dnsCard.addView(customDnsBox, lpMatchWrap(0, 0, 0, 0));
-        content.addView(dnsCard, lpMatchWrap(0, 0, 0, 0));
+        content.addView(makeSheetDivider());
 
-        content.addView(makeSectionLabel("TUNNEL"), lpMatchWrap(dp(4), dp(18), 0, dp(8)));
-
-        LinearLayout tunnelCard = makeSettingsCard();
-
-        LinearLayout lanePill = new LinearLayout(this);
-        lanePill.setOrientation(LinearLayout.HORIZONTAL);
-        lanePill.setPadding(dp(3), dp(3), dp(3), dp(3));
-        lanePill.setBackground(pillBg(C_TERM, C_BORDER, 18));
+        // --- Lanes row ---
+        LinearLayout laneRow = new LinearLayout(this);
+        laneRow.setOrientation(LinearLayout.HORIZONTAL);
+        laneRow.setGravity(Gravity.CENTER_VERTICAL);
         for (int i = 0; i < LANE_OPTIONS.length; i++) {
             final int val = LANE_OPTIONS[i];
-            TextView b = makeSegmentBtn(String.valueOf(val), v -> onSelectLanes(val));
-            b.setPadding(dp(11), dp(6), dp(11), dp(6));
+            TextView b = new TextView(this);
+            b.setText(String.valueOf(val));
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            b.setTypeface(Typeface.MONOSPACE);
+            b.setGravity(Gravity.CENTER);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                onSelectLanes(val);
+            });
             laneBtns[i] = b;
-            lanePill.addView(b);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(30), dp(26));
+            if (i > 0) lp.leftMargin = dp(4);
+            laneRow.addView(b, lp);
         }
-        tunnelCard.addView(makeSettingRow("LANES", "Parallel transport legs", lanePill));
+        content.addView(makeMinimalRow("Lanes", laneRow, 48, true));
 
-        tunnelCard.addView(makeHairline(), lpMatchWrap(0, dp(12), 0, dp(12)));
+        content.addView(makeSheetDivider());
 
-        LinearLayout mtuPill = new LinearLayout(this);
-        mtuPill.setOrientation(LinearLayout.HORIZONTAL);
-        mtuPill.setPadding(dp(3), dp(3), dp(3), dp(3));
-        mtuPill.setBackground(pillBg(C_TERM, C_BORDER, 18));
-        for (int i = 0; i < MTU_OPTIONS.length; i++) {
-            final int val = MTU_OPTIONS[i];
-            TextView b = makeSegmentBtn(String.valueOf(val), v -> onSelectMtu(val));
-            b.setPadding(dp(10), dp(6), dp(10), dp(6));
-            mtuBtns[i] = b;
-            mtuPill.addView(b);
-        }
-        tunnelCard.addView(makeSettingRow("MTU", "VPN packet size", mtuPill));
+        // --- Bypass apps row ---
+        LinearLayout bypassCtrl = new LinearLayout(this);
+        bypassCtrl.setOrientation(LinearLayout.HORIZONTAL);
+        bypassCtrl.setGravity(Gravity.CENTER_VERTICAL);
 
-        tunnelCard.addView(makeHairline(), lpMatchWrap(0, dp(12), 0, dp(12)));
+        bypassSummaryText = new TextView(this);
+        bypassSummaryText.setTextColor(C_MUTED);
+        bypassSummaryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        bypassSummaryText.setTypeface(Typeface.MONOSPACE);
+        LinearLayout.LayoutParams bpSumLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        bpSumLp.rightMargin = dp(8);
+        bypassCtrl.addView(bypassSummaryText, bpSumLp);
+        bypassCtrl.addView(makeChevron());
 
-        btnQuicToggle = makeTogglePill(v -> onToggleQuic());
-        tunnelCard.addView(makeSettingRow("QUIC / HTTP3", "UDP 443 transport", btnQuicToggle));
-
-        tunnelCard.addView(makeHairline(), lpMatchWrap(0, dp(12), 0, dp(12)));
-
-        btnIpv6Toggle = makeTogglePill(v -> onToggleIpv6());
-        tunnelCard.addView(makeSettingRow("IPV6 DUAL-STACK", "Route IPv6 through VPN", btnIpv6Toggle));
-
-        content.addView(tunnelCard, lpMatchWrap(0, 0, 0, 0));
-
-        content.addView(makeSectionLabel("ROUTING"), lpMatchWrap(dp(4), dp(18), 0, dp(8)));
-
-        LinearLayout routingCard = makeSettingsCard();
-
-        bypassCountBadge = new TextView(this);
-        bypassCountBadge.setTextColor(C_WHITE);
-        bypassCountBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        bypassCountBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        bypassCountBadge.setPadding(dp(12), dp(7), dp(12), dp(7));
-        bypassCountBadge.setBackground(pillBg(C_TERM, C_BORDER_HI, 16));
-        LinearLayout bypassRow = makeSettingRow("BYPASS APPS", "Exclude apps from VPN", bypassCountBadge);
+        LinearLayout bypassRow = makeMinimalRow("Bypass apps", bypassCtrl, 48, true);
         bypassRow.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            hideKeyboard();
             showBypassAppsDialog();
         });
-        routingCard.addView(bypassRow);
+        content.addView(bypassRow);
 
-        routingCard.addView(makeHairline(), lpMatchWrap(0, dp(12), 0, dp(12)));
+        content.addView(makeSheetDivider());
 
-        inputSocksPort = new EditText(this);
-        inputSocksPort.setTextColor(C_WHITE);
-        inputSocksPort.setHintTextColor(C_DIM);
-        inputSocksPort.setHint("1080");
-        inputSocksPort.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        inputSocksPort.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        inputSocksPort.setGravity(Gravity.CENTER);
-        inputSocksPort.setSingleLine(true);
-        inputSocksPort.setInputType(InputType.TYPE_CLASS_NUMBER);
-        inputSocksPort.setPadding(dp(8), dp(7), dp(8), dp(7));
-        inputSocksPort.setBackground(pillBg(C_TERM, C_BORDER_HI, 10));
-        inputSocksPort.setLayoutParams(new LinearLayout.LayoutParams(dp(78), LinearLayout.LayoutParams.WRAP_CONTENT));
-        routingCard.addView(makeSettingRow("SOCKS5 PORT", "Local listen port", inputSocksPort));
+        // --- Advanced disclosure row ---
+        LinearLayout advRow = new LinearLayout(this);
+        advRow.setOrientation(LinearLayout.HORIZONTAL);
+        advRow.setGravity(Gravity.CENTER_VERTICAL);
+        advRow.setMinimumHeight(dp(44));
 
-        content.addView(routingCard, lpMatchWrap(0, 0, 0, 0));
+        advancedTitleText = new TextView(this);
+        advancedTitleText.setText("Advanced");
+        advancedTitleText.setTextColor(C_MUTED);
+        advancedTitleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        advancedTitleText.setTypeface(Typeface.SANS_SERIF);
+        advRow.addView(advancedTitleText, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
+        advancedSummaryText = new TextView(this);
+        advancedSummaryText.setTextColor(C_DIM);
+        advancedSummaryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        advancedSummaryText.setTypeface(Typeface.MONOSPACE);
+        advancedSummaryText.setSingleLine(true);
+        advancedSummaryText.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams advSumLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        advSumLp.rightMargin = dp(8);
+        advRow.addView(advancedSummaryText, advSumLp);
+
+        advancedChevron = makeChevron();
+        advRow.addView(advancedChevron);
+        advRow.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            hideKeyboard();
+            showAdvancedSection = !showAdvancedSection;
+            refreshExpandSections();
+        });
+        content.addView(advRow, lpMatchWrap(0, 0, 0, 0));
+
+        advancedExpandBox = new LinearLayout(this);
+        advancedExpandBox.setOrientation(LinearLayout.VERTICAL);
+        advancedExpandBox.setVisibility(View.GONE);
+        advancedExpandBox.setPadding(0, 0, 0, dp(4));
+
+        // Port (inline underlined)
+        inputSocksPort = makeMinimalPortInput();
+        LinearLayout portRow = makeMinimalRow("Port", inputSocksPort, 42, false);
+        portRow.setOnClickListener(v -> {
+            inputSocksPort.requestFocus();
+            inputSocksPort.setSelection(inputSocksPort.getText().length());
+            showKeyboard(inputSocksPort);
+        });
+        advancedExpandBox.addView(portRow);
+
+        // MTU (inline selector)
+        LinearLayout mtuRow = new LinearLayout(this);
+        mtuRow.setOrientation(LinearLayout.HORIZONTAL);
+        mtuRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < MTU_OPTIONS.length; i++) {
+            final int val = MTU_OPTIONS[i];
+            TextView b = new TextView(this);
+            b.setText(String.valueOf(val));
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            b.setTypeface(Typeface.MONOSPACE);
+            b.setGravity(Gravity.CENTER);
+            b.setPadding(dp(8), 0, dp(8), 0);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                onSelectMtu(val);
+            });
+            mtuBtns[i] = b;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(25));
+            if (i > 0) lp.leftMargin = dp(4);
+            mtuRow.addView(b, lp);
+        }
+        advancedExpandBox.addView(makeMinimalRow("MTU", mtuRow, 42, false));
+
+        // IPv6 switch
+        switchIpv6 = new MinimalSwitchView(this);
+        LinearLayout ipv6Row = makeMinimalRow("IPv6", switchIpv6, 40, false);
+        ipv6Row.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            hideKeyboard();
+            onToggleIpv6();
+        });
+        advancedExpandBox.addView(ipv6Row);
+
+        // QUIC switch
+        switchQuic = new MinimalSwitchView(this);
+        LinearLayout quicRow = makeMinimalRow("QUIC", switchQuic, 40, false);
+        quicRow.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            hideKeyboard();
+            onToggleQuic();
+        });
+        advancedExpandBox.addView(quicRow);
+
+        content.addView(advancedExpandBox, lpMatchWrap(0, 0, 0, 0));
+
+        // --- Quiet footer ---
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView btnReset = new TextView(this);
-        btnReset.setText("RESET DEFAULTS");
-        btnReset.setTextColor(C_MUTED);
-        btnReset.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        btnReset.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        btnReset.setLetterSpacing(0.08f);
-        btnReset.setPadding(dp(14), dp(9), dp(14), dp(9));
-        btnReset.setBackground(pillBg(C_SURFACE, C_BORDER, 16));
-        btnReset.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            onResetDefaults();
-        });
-        footer.addView(btnReset);
-
-        View footSpacer = new View(this);
-        footer.addView(footSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
         TextView ver = new TextView(this);
         ver.setText("v" + getAppVersionName());
         ver.setTextColor(C_DIM);
         ver.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         ver.setTypeface(Typeface.MONOSPACE);
-        footer.addView(ver);
+        footer.addView(ver, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        content.addView(footer, lpMatchWrap(0, dp(20), 0, dp(8)));
+        btnResetSettings = new TextView(this);
+        btnResetSettings.setText("Reset");
+        btnResetSettings.setTextColor(C_DIM);
+        btnResetSettings.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        btnResetSettings.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        btnResetSettings.setPadding(dp(12), dp(6), 0, dp(6));
+        btnResetSettings.setOnClickListener(v -> {
+            if (!hasCustomSettings()) return;
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            onResetDefaults();
+        });
+        footer.addView(btnResetSettings);
+
+        content.addView(footer, lpMatchWrap(0, dp(10), 0, dp(12)));
 
         scroll.addView(content, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
-        overlay.addView(scroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        settingsSheet.addView(scroll, lpMatchWrap(0, 0, 0, 0));
 
-        return overlay;
+        FrameLayout.LayoutParams sheetLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        sheetLp.leftMargin = dp(12);
+        sheetLp.rightMargin = dp(12);
+        sheetLp.bottomMargin = dp(10);
+        sheetLp.topMargin = dp(48);
+        root.addView(settingsSheet, sheetLp);
+
+        return root;
     }
 
-    private LinearLayout makeSettingsCard() {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(14), dp(14), dp(14));
-        card.setBackground(pillBg(C_SURFACE, C_BORDER, 16));
-        return card;
+    private void attachSheetDragDismiss(View handle) {
+        final float[] downY = new float[1];
+        final boolean[] dragging = new boolean[1];
+        handle.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downY[0] = ev.getRawY();
+                    dragging[0] = false;
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dy = ev.getRawY() - downY[0];
+                    if (dy > dp(8)) {
+                        dragging[0] = true;
+                    }
+                    if (dragging[0]) {
+                        float clamped = Math.max(0f, dy);
+                        settingsSheet.setTranslationY(clamped);
+                        float fade = Math.max(0.25f, 1f - clamped / (dp(320) * 1f));
+                        settingsBackdrop.setAlpha(fade);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL: {
+                    if (dragging[0]) {
+                        float dy = ev.getRawY() - downY[0];
+                        if (dy > dp(64)) {
+                            closeSettings();
+                        } else {
+                            settingsSheet.animate().translationY(0f).setDuration(200)
+                                    .setInterpolator(new DecelerateInterpolator()).start();
+                            settingsBackdrop.animate().alpha(1f).setDuration(200).start();
+                        }
+                        dragging[0] = false;
+                        return true;
+                    }
+                    return false;
+                }
+                default:
+                    return false;
+            }
+        });
     }
 
-    private TextView makeSectionLabel(String text) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(C_MUTED);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tv.setLetterSpacing(0.20f);
-        return tv;
-    }
-
-    private LinearLayout makeSettingRow(String title, String subtitle, View control) {
+    private LinearLayout makeMinimalRow(String title, View control, int heightDp, boolean primary) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-
-        LinearLayout labels = new LinearLayout(this);
-        labels.setOrientation(LinearLayout.VERTICAL);
+        row.setMinimumHeight(dp(heightDp));
 
         TextView t = new TextView(this);
         t.setText(title);
-        t.setTextColor(C_WHITE);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        t.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        t.setLetterSpacing(0.06f);
-        labels.addView(t);
-
-        if (subtitle != null && !subtitle.isEmpty()) {
-            TextView sub = new TextView(this);
-            sub.setText(subtitle);
-            sub.setTextColor(C_DIM);
-            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-            sub.setTypeface(Typeface.SANS_SERIF);
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            slp.topMargin = dp(2);
-            labels.addView(sub, slp);
-        }
-
+        t.setTextColor(primary ? C_WHITE : C_MUTED);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, primary ? 14f : 13f);
+        t.setTypeface(Typeface.SANS_SERIF);
         LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        labelLp.rightMargin = dp(10);
-        row.addView(labels, labelLp);
+        labelLp.rightMargin = dp(8);
+        row.addView(t, labelLp);
         row.addView(control);
         return row;
     }
 
-    private EditText addFieldBlock(LinearLayout parent, String label, String hint, int inputType, boolean topSpace) {
+    private EditText makeMinimalPortInput() {
+        EditText et = new EditText(this);
+        et.setHint("1080");
+        et.setHintTextColor(C_DIM);
+        et.setTextColor(C_WHITE);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        et.setTypeface(Typeface.MONOSPACE);
+        et.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        et.setSingleLine(true);
+        et.setInputType(InputType.TYPE_CLASS_NUMBER);
+        et.setPadding(dp(4), dp(4), dp(2), dp(5));
+        et.setBackground(underlineBg(0x24FFFFFF, 0.7f));
+        et.setOnFocusChangeListener((v, hasFocus) ->
+                et.setBackground(underlineBg(hasFocus ? C_WHITE : 0x24FFFFFF, hasFocus ? 1.0f : 0.7f)));
+        et.setLayoutParams(new LinearLayout.LayoutParams(dp(80), LinearLayout.LayoutParams.WRAP_CONTENT));
+        return et;
+    }
+
+    private EditText addMinimalInlineInput(LinearLayout parent, String label, String hint, int inputType) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(38));
+
         TextView lbl = new TextView(this);
         lbl.setText(label);
         lbl.setTextColor(C_DIM);
-        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        lbl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        lbl.setLetterSpacing(0.14f);
-        parent.addView(lbl, lpMatchWrap(dp(2), topSpace ? dp(10) : 0, 0, dp(4)));
+        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        lbl.setTypeface(Typeface.SANS_SERIF);
+        row.addView(lbl, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         EditText et = new EditText(this);
         et.setHint(hint);
@@ -696,80 +874,138 @@ public final class MainActivity extends Activity implements LogBus.Listener {
         et.setTextColor(C_WHITE);
         et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         et.setTypeface(Typeface.MONOSPACE);
+        et.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         et.setSingleLine(true);
         et.setInputType(inputType);
-        et.setPadding(dp(12), dp(9), dp(12), dp(9));
-        et.setBackground(pillBg(C_TERM, C_BORDER_HI, 10));
-        parent.addView(et, lpMatchWrap(0, 0, 0, 0));
+        et.setPadding(dp(4), dp(4), dp(2), dp(5));
+        et.setBackground(underlineBg(0x24FFFFFF, 0.7f));
+        et.setOnFocusChangeListener((v, hasFocus) ->
+                et.setBackground(underlineBg(hasFocus ? C_WHITE : 0x24FFFFFF, hasFocus ? 1.0f : 0.7f)));
+        row.addView(et, new LinearLayout.LayoutParams(dp(168), LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        parent.addView(row, lpMatchWrap(0, 0, 0, 0));
         return et;
     }
 
-    private TextView makeGridChoiceBtn(String text, View.OnClickListener click) {
+    private TextView makeMinimalChipBtn(String text, View.OnClickListener click) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tv.setLetterSpacing(0.06f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setTypeface(Typeface.MONOSPACE);
         tv.setGravity(Gravity.CENTER);
         tv.setSingleLine(true);
+        tv.setPadding(dp(11), 0, dp(11), 0);
         tv.setOnClickListener(click);
         return tv;
     }
 
-    private TextView makeTogglePill(View.OnClickListener click) {
+    private TextView makeChevron() {
         TextView tv = new TextView(this);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tv.setLetterSpacing(0.10f);
+        tv.setText("\u203A");
+        tv.setTextColor(C_DIM);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
         tv.setGravity(Gravity.CENTER);
-        tv.setMinWidth(dp(56));
-        tv.setPadding(dp(14), dp(7), dp(14), dp(7));
-        tv.setOnClickListener(click);
+        tv.setLayoutParams(new LinearLayout.LayoutParams(dp(16), dp(20)));
         return tv;
     }
 
-    private View makeHairline() {
+    private View makeSheetDivider() {
         View v = new View(this);
-        v.setBackgroundColor(C_HAIRLINE);
-        v.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+        v.setBackgroundColor(0x12FFFFFF);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(0.6f))));
         return v;
+    }
+
+    private android.graphics.drawable.Drawable underlineBg(final int color, final float heightDp) {
+        final Paint p = new Paint();
+        p.setColor(color);
+        final float h = dp(heightDp);
+        return new android.graphics.drawable.Drawable() {
+            @Override
+            public void draw(Canvas canvas) {
+                android.graphics.Rect b = getBounds();
+                canvas.drawRect(b.left, b.bottom - h, b.right, b.bottom, p);
+            }
+
+            @Override
+            public void setAlpha(int alpha) {
+                p.setAlpha(alpha);
+            }
+
+            @Override
+            public void setColorFilter(android.graphics.ColorFilter colorFilter) {
+                p.setColorFilter(colorFilter);
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public int getOpacity() {
+                return android.graphics.PixelFormat.TRANSLUCENT;
+            }
+        };
     }
 
     private void openSettings() {
         if (settingsVisible) return;
         settingsVisible = true;
+        settingsClosing = false;
         settingsDirty = false;
-        refreshSettingsViews();
+        showDnsSection = false;
+        showAdvancedSection = false;
+        refreshSettingsViews(false);
+        refreshExpandSections();
         gearBtn.setActive(true);
-        settingsOverlay.setAlpha(0f);
+
         settingsOverlay.setVisibility(View.VISIBLE);
-        settingsOverlay.animate().alpha(1f).setDuration(150).start();
+        settingsBackdrop.setAlpha(0f);
+        settingsSheet.setAlpha(0f);
+        settingsSheet.setTranslationY(dp(360));
+        settingsBackdrop.animate().alpha(1f).setDuration(200).start();
+        settingsSheet.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(260)
+                .setInterpolator(new DecelerateInterpolator(2.2f))
+                .start();
     }
 
     private void closeSettings() {
-        if (!settingsVisible) return;
+        if (!settingsVisible || settingsClosing) return;
 
         if (!commitTextSettings()) {
+            settingsSheet.animate().translationY(0f).setDuration(180)
+                    .setInterpolator(new DecelerateInterpolator()).start();
+            settingsBackdrop.animate().alpha(1f).setDuration(180).start();
             return;
         }
 
+        settingsClosing = true;
         hideKeyboard();
         settingsVisible = false;
         gearBtn.setActive(false);
         refreshConfigBadge();
-        settingsOverlay.animate().alpha(0f).setDuration(130).withEndAction(() -> {
-            if (!settingsVisible) {
-                settingsOverlay.setVisibility(View.GONE);
-            }
-        }).start();
 
-        if (settingsDirty) {
-            settingsDirty = false;
-            if (RtcmuxVpnService.getState() != RtcmuxVpnService.State.OFFLINE) {
-                restartIfActive();
-                toast("Applied");
-            }
-        }
+        final boolean apply = settingsDirty;
+        settingsDirty = false;
+
+        settingsBackdrop.animate().alpha(0f).setDuration(160).start();
+        settingsSheet.animate()
+                .translationY(dp(360))
+                .alpha(0f)
+                .setDuration(170)
+                .setInterpolator(new DecelerateInterpolator(1.4f))
+                .withEndAction(() -> {
+                    settingsClosing = false;
+                    if (!settingsVisible) {
+                        settingsOverlay.setVisibility(View.GONE);
+                    }
+                    if (apply && RtcmuxVpnService.getState() != RtcmuxVpnService.State.OFFLINE) {
+                        restartIfActive();
+                        toast("Applied");
+                    }
+                })
+                .start();
     }
 
     private boolean commitTextSettings() {
@@ -798,15 +1034,19 @@ public final class MainActivity extends Activity implements LogBus.Listener {
         }
 
         String portStr = inputSocksPort.getText().toString().trim();
+        if (portStr.isEmpty()) {
+            inputSocksPort.setText(String.valueOf(store.getSocksPort()));
+            return true;
+        }
         int port;
         try {
             port = Integer.parseInt(portStr);
         } catch (NumberFormatException e) {
-            toast("Port must be 1024-65535");
+            toast("Port 1024-65535");
             return false;
         }
         if (port < 1024 || port > 65535) {
-            toast("Port must be 1024-65535");
+            toast("Port 1024-65535");
             return false;
         }
         if (port != store.getSocksPort()) {
@@ -820,52 +1060,78 @@ public final class MainActivity extends Activity implements LogBus.Listener {
         if (preset.equals(store.getDnsPreset())) return;
         store.setDnsPreset(preset);
         settingsDirty = true;
-        refreshSettingsViews();
+        refreshSettingsViews(true);
     }
 
     private void onSelectLanes(int lanes) {
         if (store.getLaneCount() == lanes) return;
         store.setLaneCount(lanes);
         settingsDirty = true;
-        refreshSettingsViews();
+        refreshSettingsViews(true);
     }
 
     private void onSelectMtu(int mtu) {
         if (store.getMtu() == mtu) return;
         store.setMtu(mtu);
         settingsDirty = true;
-        refreshSettingsViews();
+        refreshSettingsViews(true);
     }
 
     private void onToggleQuic() {
         store.setQuicEnabled(!store.isQuicEnabled());
         settingsDirty = true;
-        refreshSettingsViews();
+        refreshSettingsViews(true);
     }
 
     private void onToggleIpv6() {
         store.setIpv6Enabled(!store.isIpv6Enabled());
         settingsDirty = true;
-        refreshSettingsViews();
+        refreshSettingsViews(true);
     }
 
     private void onResetDefaults() {
         hideKeyboard();
         store.resetSettings();
         settingsDirty = true;
-        refreshSettingsViews();
+        refreshSettingsViews(true);
         toast("Defaults restored");
     }
 
+    private boolean hasCustomSettings() {
+        return store.getLaneCount() != 6
+                || store.isQuicEnabled()
+                || !store.isIpv6Enabled()
+                || store.getMtu() != 1500
+                || store.getSocksPort() != 1080
+                || !ProfileStore.DNS_CF.equals(store.getDnsPreset())
+                || !store.getBypassApps().isEmpty();
+    }
+
+    private void refreshExpandSections() {
+        dnsExpandBox.setVisibility(showDnsSection ? View.VISIBLE : View.GONE);
+        dnsChevron.animate().rotation(showDnsSection ? 90f : 0f).setDuration(160).start();
+
+        advancedExpandBox.setVisibility(showAdvancedSection ? View.VISIBLE : View.GONE);
+        advancedTitleText.setTextColor(showAdvancedSection ? C_WHITE : C_MUTED);
+        advancedSummaryText.setVisibility(showAdvancedSection ? View.GONE : View.VISIBLE);
+        advancedChevron.animate().rotation(showAdvancedSection ? 90f : 0f).setDuration(160).start();
+    }
+
     private void refreshSettingsViews() {
+        refreshSettingsViews(false);
+    }
+
+    private void refreshSettingsViews(boolean animate) {
         String preset = store.getDnsPreset();
+        String presetLabel = "CF";
         for (int i = 0; i < DNS_KEYS.length; i++) {
             boolean active = DNS_KEYS[i].equals(preset);
+            if (active) presetLabel = DNS_LABELS[i];
             dnsPresetBtns[i].setTextColor(active ? C_BG : C_MUTED);
-            dnsPresetBtns[i].setBackground(pillBg(
-                    active ? C_WHITE : C_TERM,
-                    active ? C_WHITE : C_BORDER,
-                    12));
+            dnsPresetBtns[i].setTypeface(Typeface.MONOSPACE, active ? Typeface.BOLD : Typeface.NORMAL);
+            dnsPresetBtns[i].setBackground(active
+                    ? pillBg(C_WHITE, C_WHITE, 14)
+                    : pillBg(0x0DFFFFFF, 0x17FFFFFF, 14));
         }
 
         boolean isCustom = ProfileStore.DNS_CUSTOM.equals(preset);
@@ -881,75 +1147,63 @@ public final class MainActivity extends Activity implements LogBus.Listener {
                 inputDnsV6.setText(store.getCustomDnsV6());
             }
         }
-
-        StringBuilder readout = new StringBuilder();
-        readout.append(store.getEffectiveDnsV4Primary());
-        String d2 = store.getEffectiveDnsV4Secondary();
-        if (!d2.isEmpty()) {
-            readout.append("  /  ").append(d2);
-        }
-        if (store.isIpv6Enabled()) {
-            String d6 = store.getEffectiveDnsV6();
-            if (!d6.isEmpty()) {
-                readout.append("  /  ").append(d6);
-            }
-        }
-        dnsActiveReadout.setText(readout.toString());
+        dnsSummaryText.setText(presetLabel + " \u00B7 " + store.getEffectiveDnsV4Primary());
 
         int curLanes = store.getLaneCount();
         for (int i = 0; i < LANE_OPTIONS.length; i++) {
             boolean active = (LANE_OPTIONS[i] == curLanes);
             laneBtns[i].setTextColor(active ? C_BG : C_MUTED);
-            laneBtns[i].setBackground(active ? pillBg(C_WHITE, C_WHITE, 14) : null);
+            laneBtns[i].setTypeface(Typeface.MONOSPACE, active ? Typeface.BOLD : Typeface.NORMAL);
+            laneBtns[i].setBackground(active ? pillBg(C_WHITE, C_WHITE, 13) : null);
         }
 
         int curMtu = store.getMtu();
         for (int i = 0; i < MTU_OPTIONS.length; i++) {
             boolean active = (MTU_OPTIONS[i] == curMtu);
             mtuBtns[i].setTextColor(active ? C_BG : C_MUTED);
-            mtuBtns[i].setBackground(active ? pillBg(C_WHITE, C_WHITE, 14) : null);
+            mtuBtns[i].setTypeface(Typeface.MONOSPACE, active ? Typeface.BOLD : Typeface.NORMAL);
+            mtuBtns[i].setBackground(active ? pillBg(C_WHITE, C_WHITE, 12) : null);
         }
 
-        boolean quic = store.isQuicEnabled();
-        btnQuicToggle.setText(quic ? "ON" : "OFF");
-        btnQuicToggle.setTextColor(quic ? C_BG : C_MUTED);
-        btnQuicToggle.setBackground(pillBg(quic ? C_WHITE : C_TERM, quic ? C_WHITE : C_BORDER, 16));
-
-        boolean ipv6 = store.isIpv6Enabled();
-        btnIpv6Toggle.setText(ipv6 ? "ON" : "OFF");
-        btnIpv6Toggle.setTextColor(ipv6 ? C_BG : C_MUTED);
-        btnIpv6Toggle.setBackground(pillBg(ipv6 ? C_WHITE : C_TERM, ipv6 ? C_WHITE : C_BORDER, 16));
+        switchQuic.setChecked(store.isQuicEnabled(), animate);
+        switchIpv6.setChecked(store.isIpv6Enabled(), animate);
 
         int bypassCount = store.getBypassApps().size();
-        bypassCountBadge.setText(bypassCount == 0 ? "NONE" : (bypassCount + " EXC"));
-        bypassCountBadge.setTextColor(bypassCount > 0 ? C_BG : C_WHITE);
-        bypassCountBadge.setBackground(pillBg(
-                bypassCount > 0 ? C_WHITE : C_TERM,
-                bypassCount > 0 ? C_WHITE : C_BORDER_HI,
-                16));
+        bypassSummaryText.setText(bypassCount == 0 ? "None" : String.valueOf(bypassCount));
+        bypassSummaryText.setTextColor(bypassCount > 0 ? C_WHITE : C_MUTED);
 
         if (!inputSocksPort.hasFocus()) {
             inputSocksPort.setText(String.valueOf(store.getSocksPort()));
         }
+
+        StringBuilder adv = new StringBuilder();
+        adv.append(":").append(store.getSocksPort()).append(" \u00B7 ").append(curMtu);
+        if (store.isIpv6Enabled()) adv.append(" \u00B7 IPv6");
+        if (store.isQuicEnabled()) adv.append(" \u00B7 QUIC");
+        advancedSummaryText.setText(adv.toString());
+
+        boolean custom = hasCustomSettings();
+        btnResetSettings.setTextColor(custom ? C_MUTED : C_DIM);
+        btnResetSettings.setEnabled(custom);
     }
 
     private void refreshConfigBadge() {
         StringBuilder sb = new StringBuilder();
         sb.append(store.getLaneCount()).append("L");
         if (store.isVpnMode()) {
-            sb.append("  ").append(store.getEffectiveDnsV4Primary());
+            sb.append(" \u00B7 ").append(store.getEffectiveDnsV4Primary());
             if (store.isIpv6Enabled()) {
-                sb.append("  V6");
+                sb.append(" \u00B7 V6");
             }
             int exc = store.getBypassApps().size();
             if (exc > 0) {
-                sb.append("  ").append(exc).append(" EXC");
+                sb.append(" \u00B7 ").append(exc).append(" EXC");
             }
         } else {
-            sb.append("  127.0.0.1:").append(store.getSocksPort());
+            sb.append(" \u00B7 127.0.0.1:").append(store.getSocksPort());
         }
         if (store.isQuicEnabled()) {
-            sb.append("  QUIC");
+            sb.append(" \u00B7 QUIC");
         }
         configBadge.setText(sb.toString());
     }
@@ -1587,6 +1841,13 @@ public final class MainActivity extends Activity implements LogBus.Listener {
         logView.append(sb);
     }
 
+    private void showKeyboard(View target) {
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
     private void hideKeyboard() {
         View focus = getCurrentFocus();
         if (focus != null) {
@@ -1603,7 +1864,7 @@ public final class MainActivity extends Activity implements LogBus.Listener {
             PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
             if (pi != null && pi.versionName != null) return pi.versionName;
         } catch (Exception ignored) {}
-        return "1.0.16";
+        return "1.0.18";
     }
 
     private static boolean isValidIpv4(String s) {
@@ -1671,6 +1932,86 @@ public final class MainActivity extends Activity implements LogBus.Listener {
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private static final class MinimalSwitchView extends View {
+        private final Paint trackFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint trackStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint thumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF trackRect = new RectF();
+        private final ArgbEvaluator argb = new ArgbEvaluator();
+        private final float density;
+        private boolean checked = false;
+        private float progress = 0f;
+        private ValueAnimator anim;
+
+        MinimalSwitchView(Context ctx) {
+            super(ctx);
+            this.density = ctx.getResources().getDisplayMetrics().density;
+            trackStroke.setStyle(Paint.Style.STROKE);
+            trackStroke.setStrokeWidth(0.8f * density);
+        }
+
+        void setChecked(boolean on, boolean animate) {
+            if (this.checked == on && anim == null) {
+                float target = on ? 1f : 0f;
+                if (Math.abs(progress - target) < 0.001f) return;
+            }
+            this.checked = on;
+            float target = on ? 1f : 0f;
+            if (anim != null) {
+                anim.cancel();
+                anim = null;
+            }
+            if (animate) {
+                anim = ValueAnimator.ofFloat(progress, target);
+                anim.setDuration(180L);
+                anim.setInterpolator(new DecelerateInterpolator(1.8f));
+                anim.addUpdateListener(a -> {
+                    progress = (Float) a.getAnimatedValue();
+                    invalidate();
+                });
+                anim.start();
+            } else {
+                progress = target;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            setMeasuredDimension(Math.round(40f * density), Math.round(22f * density));
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            float r = h * 0.5f;
+            float halfStroke = 0.4f * density;
+            trackRect.set(halfStroke, halfStroke, w - halfStroke, h - halfStroke);
+
+            int fill = (Integer) argb.evaluate(progress, 0x1AFFFFFF, C_WHITE);
+            trackFill.setColor(fill);
+            canvas.drawRoundRect(trackRect, r, r, trackFill);
+
+            if (progress < 0.98f) {
+                int strokeAlpha = Math.round(0x24 * (1f - progress));
+                trackStroke.setColor((strokeAlpha << 24) | 0x00FFFFFF);
+                canvas.drawRoundRect(trackRect, r, r, trackStroke);
+            }
+
+            float thumbR = 8f * density;
+            float pad = 3f * density + thumbR;
+            float cx = pad + (w - 2f * pad) * progress;
+            int thumbCol = (Integer) argb.evaluate(progress, C_MUTED, C_BG);
+            thumbPaint.setColor(thumbCol);
+            canvas.drawCircle(cx, h * 0.5f, thumbR, thumbPaint);
+        }
     }
 
     private GradientDrawable pillBg(int fill, int stroke, int radiusDp) {
