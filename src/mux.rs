@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tracing::debug;
 
 use crate::multipath::{MultipathEngine, MultipathStats};
@@ -12,8 +12,8 @@ use crate::wire::{MuxFrame, TargetAddr};
 
 pub const MAX_STREAM_CHUNK: usize = 1200;
 const STREAM_RWND_BYTES: u32 = 1024 * 1024;
-const MAX_STREAM_INFLIGHT: usize = 96;
-const MIN_GLOBAL_CWND: usize = 24;
+const MAX_STREAM_INFLIGHT: usize = 192;
+const MIN_GLOBAL_CWND: usize = 32;
 const INIT_GLOBAL_CWND: usize = 64;
 const MAX_GLOBAL_CWND: usize = 140;
 const STREAM_FAIR_BYPASS: usize = 2;
@@ -111,6 +111,7 @@ pub struct StreamMux {
     retransmits: AtomicU64,
     acked_pkts: AtomicU64,
     global_cwnd: AtomicUsize,
+    cwnd_notify: Notify,
     closed: AtomicBool,
 }
 
@@ -167,6 +168,7 @@ impl StreamMux {
             retransmits: AtomicU64::new(0),
             acked_pkts: AtomicU64::new(0),
             global_cwnd: AtomicUsize::new(INIT_GLOBAL_CWND),
+            cwnd_notify: Notify::new(),
             closed: AtomicBool::new(false),
         });
 
@@ -197,6 +199,7 @@ impl StreamMux {
             return;
         }
         self.streams.lock().await.clear();
+        self.cwnd_notify.notify_waiters();
         self.engine.close().await;
     }
 
@@ -313,6 +316,9 @@ impl StreamMux {
     async fn send_stream_chunk(&self, stream_id: u32, payload: Vec<u8>) -> Result<()> {
 
         let frame = loop {
+            let notified = self.cwnd_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let maybe_frame = {
                 let mut map = self.streams.lock().await;
                 let cwnd = self.global_cwnd.load(Ordering::Relaxed);
@@ -350,7 +356,10 @@ impl StreamMux {
             if let Some(f) = maybe_frame {
                 break f;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
         };
 
         self.total_tx_bytes
@@ -393,6 +402,7 @@ impl StreamMux {
             }
             map.remove(&stream_id);
         }
+        self.cwnd_notify.notify_waiters();
         let _ = self
             .engine
             .send_frame(&MuxFrame::StreamRst { stream_id })
@@ -551,6 +561,7 @@ impl StreamMux {
                         let acked = before.saturating_sub(st.tx_unacked.len());
                         if acked > 0 {
                             self.acked_pkts.fetch_add(acked as u64, Ordering::Relaxed);
+                            self.cwnd_notify.notify_waiters();
                         }
                         let mut highest_sacked = ack_seq;
                         for (&seq, pkt) in st.tx_unacked.iter_mut() {
@@ -579,7 +590,7 @@ impl StreamMux {
                                 {
                                     pkt.sent_at = now;
                                     pkt.retries += 1;
-                                    fast_retx.push(pkt.frame.clone());
+                                    fast_retx.push((pkt.frame.clone(), pkt.retries));
                                 }
                             }
                         }
@@ -588,13 +599,14 @@ impl StreamMux {
                         }
                     }
                 }
-                for f in fast_retx {
+                for (f, retry_num) in fast_retx {
                     self.retransmits.fetch_add(1, Ordering::Relaxed);
-                    let _ = self.engine.send_frame(&f).await;
+                    let _ = self.engine.send_frame_with_offset(&f, retry_num).await;
                 }
             }
             MuxFrame::StreamRst { stream_id } => {
                 self.streams.lock().await.remove(&stream_id);
+                self.cwnd_notify.notify_waiters();
             }
             MuxFrame::UdpData {
                 flow_id,
@@ -616,6 +628,9 @@ impl StreamMux {
     async fn retransmit_loop(&self) {
         let mut tick = tokio::time::interval(RETX_TICK);
         let mut last_cwnd_at = Instant::now();
+        let mut last_backoff_at = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
         let mut last_acked: u64 = 0;
         let mut ewma_delivery_pps: f64 = 0.0;
 
@@ -683,6 +698,9 @@ impl StreamMux {
                 for id in &dead_streams {
                     map.remove(id);
                 }
+                if !dead_streams.is_empty() {
+                    self.cwnd_notify.notify_waiters();
+                }
             }
 
             for ack in due_acks {
@@ -716,32 +734,107 @@ impl StreamMux {
 
                 let q_ms = self.engine.queue_delay_ms();
                 let active_lanes = self.engine.active_peer_leg_count();
-                let dyn_max_cwnd = (60 + active_lanes * 40).clamp(MAX_GLOBAL_CWND, 380);
                 let cur = self.global_cwnd.load(Ordering::Relaxed);
-                let next = if q_ms > 450 {
-
-                    ((cur * 50) / 100).max(MIN_GLOBAL_CWND)
-                } else if q_ms > 180 {
-
-                    ((cur * 70) / 100).max(MIN_GLOBAL_CWND)
-                } else if delta_acked > 0 && q_ms < 120 {
-                    let bdp = (ewma_delivery_pps * self.engine.base_rtt_secs() * 1.35).ceil() as usize;
-                    let target = (bdp + 16 * active_lanes.min(4)).clamp(MIN_GLOBAL_CWND, dyn_max_cwnd);
-                    if target > cur {
-                        (cur + 16).min(target)
-                    } else {
-                        target
-                    }
-                } else if total_inflight == 0 {
+                let backoff_cooldown = self
+                    .engine
+                    .min_rtt()
+                    .clamp(Duration::from_millis(500), Duration::from_secs(2));
+                let can_backoff = now.duration_since(last_backoff_at) >= backoff_cooldown;
+                let (next, backed_off, decay_pps) = compute_next_cwnd(
+                    cur,
+                    q_ms,
+                    delta_acked,
+                    total_inflight,
+                    ewma_delivery_pps,
+                    self.engine.base_rtt_secs(),
+                    active_lanes,
+                    can_backoff,
+                );
+                if decay_pps {
                     ewma_delivery_pps *= 0.5;
-                    INIT_GLOBAL_CWND
-                } else {
-                    cur
-                };
+                }
+                if backed_off {
+                    last_backoff_at = now;
+                }
                 if next != cur {
                     self.global_cwnd.store(next, Ordering::Relaxed);
+                    if next > cur {
+                        self.cwnd_notify.notify_waiters();
+                    }
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_next_cwnd(
+    cur: usize,
+    q_ms: u64,
+    delta_acked: u64,
+    total_inflight: usize,
+    ewma_delivery_pps: f64,
+    base_rtt_secs: f64,
+    active_lanes: usize,
+    can_backoff: bool,
+) -> (usize, bool, bool) {
+    let dyn_max_cwnd = (60 + active_lanes * 40).clamp(MAX_GLOBAL_CWND, 380);
+    if q_ms > 450 {
+        if can_backoff {
+            (((cur * 55) / 100).max(MIN_GLOBAL_CWND), true, false)
+        } else {
+            (cur, false, false)
+        }
+    } else if q_ms > 200 {
+        if can_backoff {
+            (((cur * 75) / 100).max(MIN_GLOBAL_CWND), true, false)
+        } else {
+            (cur, false, false)
+        }
+    } else if delta_acked > 0 && q_ms < 150 {
+        let bdp = (ewma_delivery_pps * base_rtt_secs * 1.35).ceil() as usize;
+        let target = (bdp + 16 * active_lanes.min(4)).clamp(MIN_GLOBAL_CWND, dyn_max_cwnd);
+        let next = if target > cur {
+            (cur + 24).min(target)
+        } else {
+            target
+        };
+        (next, false, false)
+    } else if total_inflight == 0 {
+        (INIT_GLOBAL_CWND, false, true)
+    } else {
+        (cur, false, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cwnd_backoff_respects_cooldown_and_grows_on_low_delay() {
+        let (next, backed_off, decay) = compute_next_cwnd(200, 500, 10, 100, 400.0, 0.25, 6, true);
+        assert_eq!(next, 110);
+        assert!(backed_off);
+        assert!(!decay);
+
+        // Inside cooldown window: do not repeatedly halve cwnd.
+        let (held, backed_off, _) = compute_next_cwnd(next, 500, 0, 100, 400.0, 0.25, 6, false);
+        assert_eq!(held, 110);
+        assert!(!backed_off);
+
+        let (mild, backed_off, _) = compute_next_cwnd(200, 250, 10, 100, 400.0, 0.25, 6, true);
+        assert_eq!(mild, 150);
+        assert!(backed_off);
+
+        // Low queue delay with accurate 250ms base RTT grows by +24 toward BDP target.
+        let (grown, backed_off, _) = compute_next_cwnd(110, 40, 50, 80, 1000.0, 0.25, 6, true);
+        assert_eq!(grown, 134);
+        assert!(!backed_off);
+
+        // Idle resets to INIT_GLOBAL_CWND.
+        let (idle, _, decay) = compute_next_cwnd(200, 170, 0, 0, 400.0, 0.25, 6, true);
+        assert_eq!(idle, INIT_GLOBAL_CWND);
+        assert!(decay);
     }
 }

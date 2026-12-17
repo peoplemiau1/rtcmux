@@ -395,7 +395,11 @@ impl MultiUserServer {
                 connected_clients += 1;
             }
             let active_lanes = sess.engine.active_peer_leg_count();
-            let rtt_ms = (sess.engine.min_rtt().as_micros() as f64) / 1000.0;
+            let rtt_ms = sess
+                .engine
+                .min_measured_rtt()
+                .map(|d| (d.as_micros() as f64) / 1000.0)
+                .unwrap_or(0.0);
 
             active_streams += ms.active_streams;
             total_tx_bytes += ms.total_tx_bytes;

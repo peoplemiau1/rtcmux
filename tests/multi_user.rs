@@ -495,3 +495,118 @@ async fn separate_named_user_psks_on_same_room() -> Result<()> {
     server.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn client_with_fewer_lanes_reports_real_rtt_not_50ms() -> Result<()> {
+        struct UnicastMockLeg {
+            lane_id: usize,
+            hub: Arc<MockRoomHub>,
+            nick: String,
+            rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+            closed: AtomicBool,
+            close_notify: Notify,
+        }
+        #[async_trait]
+        impl CarrierLeg for UnicastMockLeg {
+            fn name(&self) -> &str {
+                &self.nick
+            }
+            fn max_bitrate_bps(&self) -> u64 {
+                80_000_000
+            }
+            fn health(&self) -> LegHealth {
+                if self.closed.load(Ordering::Relaxed) {
+                    LegHealth::Down
+                } else {
+                    LegHealth::Up
+                }
+            }
+            fn is_reliable(&self) -> bool {
+                true
+            }
+            async fn send_packet(&self, pkt: Vec<u8>) -> Result<()> {
+                let tx = self.hub.inbound_tx.clone();
+                let lane_id = self.lane_id;
+                let nick = self.nick.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let _ = tx
+                        .send(InboundHubPkt {
+                            lane_id,
+                            from: nick,
+                            msg_lane: Some(lane_id as u64),
+                            pkt,
+                        })
+                        .await;
+                });
+                Ok(())
+            }
+            async fn recv_packet(&self) -> Result<Vec<u8>> {
+                let mut rx = self.rx.lock().await;
+                tokio::select! {
+                    _ = self.close_notify.notified() => bail!("closed"),
+                    item = rx.recv() => item.ok_or_else(|| anyhow::anyhow!("closed")),
+                }
+            }
+            async fn close(&self) {
+                if !self.closed.swap(true, Ordering::Relaxed) {
+                    self.hub.client_endpoints.write().unwrap().remove(&self.nick);
+                    self.close_notify.notify_waiters();
+                }
+            }
+        }
+
+        let psk = [0x33u8; 32];
+        let (hub, inbound_rx) = MockRoomHub::new(8);
+        let server = MultiUserServer::start(
+            Arc::clone(&hub) as Arc<dyn PacketHub>,
+            inbound_rx,
+            vec![("default".to_string(), psk)],
+            FecConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            true,
+            vec!["https://example.ktalk.ru/testroom".to_string()],
+        );
+
+        let mut legs: Vec<Arc<dyn CarrierLeg>> = Vec::new();
+        for lane in 0..2 {
+            let nick = format!("narrow-lane{lane}");
+            let (tx, rx) = mpsc::channel(256);
+            hub.client_endpoints.write().unwrap().insert(nick.clone(), tx);
+            legs.push(Arc::new(UnicastMockLeg {
+                lane_id: lane,
+                hub: Arc::clone(&hub),
+                nick,
+                rx: Mutex::new(rx),
+                closed: AtomicBool::new(false),
+                close_notify: Notify::new(),
+            }));
+        }
+        let crypto = Arc::new(SessionCrypto::new(&psk, Role::Client));
+        let (engine, frame_rx) = MultipathEngine::start(
+            crypto,
+            legs,
+            FecConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let (mux, _inc_s, _inc_u) = StreamMux::start(engine, frame_rx, 1);
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let st = server.stats().await;
+        assert_eq!(st.clients.len(), 1);
+        let c = &st.clients[0];
+        assert_eq!(c.active_lanes, 2, "expected 2 active lanes, got {:?}", c);
+        assert!(
+            c.rtt_ms >= 100.0 && c.rtt_ms < 500.0,
+            "expected real ~120ms RTT (not 50ms fallback from 6 idle lanes), got {:?}",
+            c
+        );
+
+        mux.close().await;
+        server.close().await;
+        Ok(())
+    }

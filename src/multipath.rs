@@ -15,6 +15,8 @@ use crate::wire::MuxFrame;
 const LEG_PING_INTERVAL: Duration = Duration::from_millis(500);
 const LEG_STALE_AFTER: Duration = Duration::from_secs(8);
 const FEC_FLUSH_INTERVAL: Duration = Duration::from_millis(15);
+const DEFAULT_MIN_RTT_US: u64 = 80_000;
+const UNMEASURED_RTT_US: u64 = 500_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LegStats {
@@ -86,8 +88,8 @@ struct LegRuntime {
     carrier: Arc<dyn CarrierLeg>,
     pacer: Mutex<TokenBucket>,
     rtt_us: AtomicU64,
-    last_rtt_us: AtomicU64,
     base_rtt_us: AtomicU64,
+    window_min_rtt_us: AtomicU64,
     last_rx_unix_ms: AtomicU64,
     tx_bytes: AtomicU64,
     rx_bytes: AtomicU64,
@@ -99,25 +101,30 @@ impl LegRuntime {
     }
 
     fn effective_health(&self) -> LegHealth {
+        self.effective_health_at(now_unix_ms())
+    }
+
+    fn effective_health_at(&self, now_ms: u64) -> LegHealth {
         let base = self.carrier.health();
         if base != LegHealth::Up {
             return base;
         }
         let last = self.last_rx_unix_ms.load(Ordering::Relaxed);
-        if last == 0 {
-            return LegHealth::Up;
-        }
-        let now = now_unix_ms();
-        if now.saturating_sub(last) > LEG_STALE_AFTER.as_millis() as u64 {
+        if last == 0 || now_ms.saturating_sub(last) > LEG_STALE_AFTER.as_millis() as u64 {
             LegHealth::Degraded
         } else {
             LegHealth::Up
         }
     }
 
-    fn rtt_us(&self) -> u64 {
+    fn measured_rtt_us(&self) -> Option<u64> {
         let v = self.rtt_us.load(Ordering::Relaxed);
-        if v == 0 { 50_000 } else { v }
+        (v > 0).then_some(v)
+    }
+
+    fn is_paired_up(&self, now_ms: u64) -> bool {
+        self.effective_health_at(now_ms) == LegHealth::Up
+            && self.rtt_us.load(Ordering::Relaxed) > 0
     }
 }
 
@@ -143,8 +150,8 @@ impl MultipathEngine {
                 pacer: Mutex::new(TokenBucket::new(carrier.max_bitrate_bps())),
                 carrier,
                 rtt_us: AtomicU64::new(0),
-                last_rtt_us: AtomicU64::new(0),
                 base_rtt_us: AtomicU64::new(0),
+                window_min_rtt_us: AtomicU64::new(0),
                 last_rx_unix_ms: AtomicU64::new(0),
                 tx_bytes: AtomicU64::new(0),
                 rx_bytes: AtomicU64::new(0),
@@ -206,15 +213,28 @@ impl MultipathEngine {
         }
     }
 
-    pub fn min_rtt(&self) -> Duration {
-        let min_us = self
+    pub fn min_measured_rtt(&self) -> Option<Duration> {
+        let now = now_unix_ms();
+        let fresh = self
             .legs
             .iter()
-            .filter(|l| l.is_usable())
-            .map(|l| l.rtt_us())
-            .min()
-            .unwrap_or(80_000);
-        Duration::from_micros(min_us)
+            .filter(|l| l.is_paired_up(now))
+            .filter_map(|l| l.measured_rtt_us())
+            .min();
+        fresh
+            .or_else(|| {
+                self.legs
+                    .iter()
+                    .filter(|l| l.is_usable())
+                    .filter_map(|l| l.measured_rtt_us())
+                    .min()
+            })
+            .map(Duration::from_micros)
+    }
+
+    pub fn min_rtt(&self) -> Duration {
+        self.min_measured_rtt()
+            .unwrap_or(Duration::from_micros(DEFAULT_MIN_RTT_US))
     }
 
     pub fn all_legs_reliable(&self) -> bool {
@@ -226,12 +246,26 @@ impl MultipathEngine {
     }
 
     pub fn base_rtt_secs(&self) -> f64 {
+        let now = now_unix_ms();
         let mut best_us = u64::MAX;
         for l in &self.legs {
-            if l.is_usable() {
+            if !l.is_paired_up(now) {
+                continue;
+            }
+            let b = l.base_rtt_us.load(Ordering::Relaxed);
+            let v = if b > 0 { b } else { l.rtt_us.load(Ordering::Relaxed) };
+            if v > 0 && v < best_us {
+                best_us = v;
+            }
+        }
+        if best_us == u64::MAX {
+            for l in &self.legs {
+                if !l.is_usable() {
+                    continue;
+                }
                 let b = l.base_rtt_us.load(Ordering::Relaxed);
-                let v = if b > 0 { b } else { l.rtt_us() };
-                if v < best_us {
+                let v = if b > 0 { b } else { l.rtt_us.load(Ordering::Relaxed) };
+                if v > 0 && v < best_us {
                     best_us = v;
                 }
             }
@@ -240,34 +274,27 @@ impl MultipathEngine {
     }
 
     pub fn queue_delay_ms(&self) -> u64 {
-        let mut max_q_us: u64 = 0;
-        for l in &self.legs {
-            if !l.is_usable() {
-                continue;
-            }
-            let base = l.base_rtt_us.load(Ordering::Relaxed);
-            let last = l.last_rtt_us.load(Ordering::Relaxed);
-            if base > 0 && last > base {
-                max_q_us = max_q_us.max(last - base);
-            }
+        let now = now_unix_ms();
+        let mut delays: Vec<u64> = self
+            .legs
+            .iter()
+            .filter(|l| l.is_paired_up(now))
+            .filter_map(|l| {
+                let base = l.base_rtt_us.load(Ordering::Relaxed);
+                let ewma = l.rtt_us.load(Ordering::Relaxed);
+                (base > 0 && ewma > 0).then(|| ewma.saturating_sub(base))
+            })
+            .collect();
+        if delays.is_empty() {
+            return 0;
         }
-        max_q_us / 1000
+        delays.sort_unstable();
+        delays[(delays.len() - 1) / 2] / 1000
     }
 
     pub fn active_peer_leg_count(&self) -> usize {
         let now = now_unix_ms();
-        let paired = self
-            .legs
-            .iter()
-            .filter(|l| {
-                if l.effective_health() != LegHealth::Up {
-                    return false;
-                }
-                let rtt = l.rtt_us.load(Ordering::Relaxed);
-                let last = l.last_rx_unix_ms.load(Ordering::Relaxed);
-                rtt > 0 && last > 0 && now.saturating_sub(last) <= LEG_STALE_AFTER.as_millis() as u64
-            })
-            .count();
+        let paired = self.legs.iter().filter(|l| l.is_paired_up(now)).count();
         if paired > 0 {
             paired
         } else {
@@ -337,38 +364,51 @@ impl MultipathEngine {
 
     fn pick_reliable_lane(&self, affinity_key: Option<u32>, skip_id: Option<u8>) -> Arc<LegRuntime> {
         let now = now_unix_ms();
-        let is_paired_up = |l: &Arc<LegRuntime>| -> bool {
-            if l.effective_health() != LegHealth::Up {
-                return false;
-            }
-            let rtt = l.rtt_us.load(Ordering::Relaxed);
-            let last = l.last_rx_unix_ms.load(Ordering::Relaxed);
-            rtt > 0 && last > 0 && now.saturating_sub(last) <= LEG_STALE_AFTER.as_millis() as u64
-        };
 
         let mut span = 0usize;
+        let mut min_paired_rtt_us = u64::MAX;
         for (i, l) in self.legs.iter().enumerate() {
             let rtt = l.rtt_us.load(Ordering::Relaxed);
             let last = l.last_rx_unix_ms.load(Ordering::Relaxed);
             if rtt > 0 && last > 0 && now.saturating_sub(last) <= 60_000 {
                 span = i + 1;
             }
+            if l.is_paired_up(now) && rtt < min_paired_rtt_us {
+                min_paired_rtt_us = rtt;
+            }
         }
         if span == 0 {
             span = self.legs.len();
         }
+        let fast_cutoff_us = if min_paired_rtt_us < u64::MAX {
+            Some(min_paired_rtt_us.saturating_mul(2).saturating_add(300_000))
+        } else {
+            None
+        };
 
         let home = match affinity_key {
             Some(k) => (k as usize) % span,
             None => (self.rr_cursor.fetch_add(1, Ordering::Relaxed) as usize) % span,
         };
 
+        if let Some(cutoff) = fast_cutoff_us {
+            for off in 0..span {
+                let l = &self.legs[(home + off) % span];
+                if skip_id == Some(l.id) {
+                    continue;
+                }
+                if l.is_paired_up(now) && l.rtt_us.load(Ordering::Relaxed) <= cutoff {
+                    return Arc::clone(l);
+                }
+            }
+        }
+
         for off in 0..span {
             let l = &self.legs[(home + off) % span];
             if skip_id == Some(l.id) {
                 continue;
             }
-            if is_paired_up(l) {
+            if l.is_paired_up(now) {
                 return Arc::clone(l);
             }
         }
@@ -378,7 +418,7 @@ impl MultipathEngine {
             if skip_id == Some(l.id) {
                 continue;
             }
-            if l.effective_health() == LegHealth::Up {
+            if l.is_usable() && l.last_rx_unix_ms.load(Ordering::Relaxed) > 0 {
                 return Arc::clone(l);
             }
         }
@@ -424,7 +464,7 @@ impl MultipathEngine {
         }
         candidates.sort_by_key(|l| {
             let penalty = if l.effective_health() == LegHealth::Up { 0 } else { 500_000 };
-            l.rtt_us() + penalty
+            l.measured_rtt_us().unwrap_or(UNMEASURED_RTT_US) + penalty
         });
 
         let send_count = if duplicate && candidates.len() >= 2 { 2 } else { 1 };
@@ -485,7 +525,7 @@ impl MultipathEngine {
             };
             let health_bonus: i64 = if leg.effective_health() == LegHealth::Up { 100_000 } else { 0 };
             let token_bonus: i64 = if avail >= need_bytes as f64 { 50_000 } else { 0 };
-            let rtt_penalty: i64 = (leg.rtt_us() / 1000) as i64;
+            let rtt_penalty: i64 = (leg.measured_rtt_us().unwrap_or(UNMEASURED_RTT_US) / 1000) as i64;
 
             let rr_bonus: i64 = (usable.len() - offset) as i64 * 10;
             let score = health_bonus + token_bonus + rr_bonus - rtt_penalty;
@@ -567,19 +607,22 @@ impl MultipathEngine {
                         }
                         let now_us = now_unix_us();
                         if now_us >= ts_micros {
-                            let sample = now_us - ts_micros;
+                            let sample = (now_us - ts_micros).max(1);
                             if sample < 10_000_000 {
-                                leg.last_rtt_us.store(sample, Ordering::Relaxed);
                                 let prev = leg.rtt_us.load(Ordering::Relaxed);
                                 let ewma = if prev == 0 {
                                     sample
                                 } else {
-                                    (prev * 3 + sample) / 4
+                                    ((prev * 3 + sample) / 4).max(1)
                                 };
                                 leg.rtt_us.store(ewma, Ordering::Relaxed);
                                 let base = leg.base_rtt_us.load(Ordering::Relaxed);
                                 if base == 0 || sample < base {
                                     leg.base_rtt_us.store(sample, Ordering::Relaxed);
+                                }
+                                let wmin = leg.window_min_rtt_us.load(Ordering::Relaxed);
+                                if wmin == 0 || sample < wmin {
+                                    leg.window_min_rtt_us.store(sample, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -619,15 +662,7 @@ impl MultipathEngine {
                     }
                 }
                 _ = base_decay_tick.tick() => {
-
-                    for leg in &self.legs {
-                        let base = leg.base_rtt_us.load(Ordering::Relaxed);
-                        let last = leg.last_rtt_us.load(Ordering::Relaxed);
-                        if base > 0 && last > base && last < base.saturating_mul(2) {
-                            let nudged = (base + base / 50).min(last);
-                            leg.base_rtt_us.store(nudged, Ordering::Relaxed);
-                        }
-                    }
+                    self.decay_base_rtts();
                 }
                 _ = fec_tick.tick() => {
                     let shards = {
@@ -638,6 +673,22 @@ impl MultipathEngine {
                         let _ = self.dispatch_bulk_shard(&shard, None).await;
                     }
                 }
+            }
+        }
+    }
+
+    fn decay_base_rtts(&self) {
+        let now = now_unix_ms();
+        for leg in &self.legs {
+            let wmin = leg.window_min_rtt_us.swap(0, Ordering::Relaxed);
+            if !leg.is_paired_up(now) || wmin == 0 {
+                continue;
+            }
+            let base = leg.base_rtt_us.load(Ordering::Relaxed);
+            if base > 0 && wmin > base {
+                let step = ((wmin - base) / 8).max(base / 50).max(1_000);
+                let nudged = base.saturating_add(step).min(wmin);
+                leg.base_rtt_us.store(nudged, Ordering::Relaxed);
             }
         }
     }
@@ -679,4 +730,200 @@ fn now_unix_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Role;
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicU8;
+    use tokio::sync::Notify;
+
+    struct DummyLeg {
+        name: String,
+        reliable: bool,
+        health: AtomicU8,
+        closed: AtomicBool,
+        notify: Notify,
+    }
+
+    impl DummyLeg {
+        fn new(name: &str, reliable: bool) -> Arc<Self> {
+            Arc::new(Self {
+                name: name.to_string(),
+                reliable,
+                health: AtomicU8::new(1),
+                closed: AtomicBool::new(false),
+                notify: Notify::new(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl CarrierLeg for DummyLeg {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn max_bitrate_bps(&self) -> u64 {
+            80_000_000
+        }
+        fn health(&self) -> LegHealth {
+            if self.closed.load(Ordering::Relaxed) || self.health.load(Ordering::Relaxed) == 0 {
+                LegHealth::Down
+            } else {
+                LegHealth::Up
+            }
+        }
+        fn is_reliable(&self) -> bool {
+            self.reliable
+        }
+        async fn send_packet(&self, _pkt: Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+        async fn recv_packet(&self) -> Result<Vec<u8>> {
+            if self.closed.load(Ordering::Relaxed) {
+                anyhow::bail!("closed");
+            }
+            self.notify.notified().await;
+            anyhow::bail!("closed")
+        }
+        async fn close(&self) {
+            if !self.closed.swap(true, Ordering::Relaxed) {
+                self.notify.notify_waiters();
+            }
+        }
+    }
+
+    fn make_engine(count: usize, reliable: bool) -> Arc<MultipathEngine> {
+        let crypto = Arc::new(SessionCrypto::new(&[0x42u8; 32], Role::Server));
+        let legs: Vec<Arc<LegRuntime>> = (0..count)
+            .map(|i| {
+                Arc::new(LegRuntime {
+                    id: i as u8,
+                    carrier: DummyLeg::new(&format!("leg-{i}"), reliable),
+                    pacer: Mutex::new(TokenBucket::new(80_000_000)),
+                    rtt_us: AtomicU64::new(0),
+                    base_rtt_us: AtomicU64::new(0),
+                    window_min_rtt_us: AtomicU64::new(0),
+                    last_rx_unix_ms: AtomicU64::new(0),
+                    tx_bytes: AtomicU64::new(0),
+                    rx_bytes: AtomicU64::new(0),
+                })
+            })
+            .collect();
+        Arc::new(MultipathEngine {
+            crypto,
+            legs,
+            fec_tx: Mutex::new(FecEncoder::new(FecConfig::default())),
+            fec_rx: Mutex::new(FecDecoder::new()),
+            rr_cursor: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn unmeasured_legs_do_not_poison_rtt_or_base_rtt() {
+        let eng = make_engine(4, true);
+        assert_eq!(eng.min_measured_rtt(), None);
+        assert_eq!(eng.min_rtt(), Duration::from_millis(80));
+        assert!((eng.base_rtt_secs() - 0.12).abs() < 1e-6);
+
+        let now = now_unix_ms();
+        eng.legs[0].last_rx_unix_ms.store(now, Ordering::Relaxed);
+        eng.legs[0].rtt_us.store(220_000, Ordering::Relaxed);
+        eng.legs[0].base_rtt_us.store(180_000, Ordering::Relaxed);
+
+        assert_eq!(eng.legs[0].effective_health(), LegHealth::Up);
+        assert_eq!(eng.legs[1].effective_health(), LegHealth::Degraded);
+        assert_eq!(eng.active_peer_leg_count(), 1);
+        assert_eq!(eng.min_measured_rtt(), Some(Duration::from_millis(220)));
+        assert_eq!(eng.min_rtt(), Duration::from_millis(220));
+        assert!((eng.base_rtt_secs() - 0.18).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn scheduler_prefers_measured_and_skips_congested_reliable_lane() {
+        let now = now_unix_ms();
+
+        // Unreliable: measured 220ms leg beats unmeasured 0ms leg.
+        let unreq = make_engine(2, false);
+        unreq.legs[1].last_rx_unix_ms.store(now, Ordering::Relaxed);
+        unreq.legs[1].rtt_us.store(220_000, Ordering::Relaxed);
+        for _ in 0..4 {
+            assert_eq!(unreq.select_bulk_leg(1200, None).await.id, 1);
+        }
+
+        // Reliable: skips severely congested home leg and unmeasured leg.
+        let rel = make_engine(3, true);
+        rel.legs[0].last_rx_unix_ms.store(now, Ordering::Relaxed);
+        rel.legs[0].rtt_us.store(1_200_000, Ordering::Relaxed);
+        rel.legs[1].last_rx_unix_ms.store(now, Ordering::Relaxed);
+        rel.legs[1].rtt_us.store(150_000, Ordering::Relaxed);
+        assert_eq!(rel.pick_reliable_lane(Some(0), None).id, 1);
+
+        // Reliable: preserves affinity when home leg is within cutoff (2*150 + 300 = 600ms).
+        rel.legs[0].rtt_us.store(350_000, Ordering::Relaxed);
+        assert_eq!(rel.pick_reliable_lane(Some(0), None).id, 0);
+        assert_eq!(rel.pick_reliable_lane(Some(1), None).id, 1);
+
+        // Reliable fallback: prefers previously-seen stale leg over never-seen leg.
+        let stale = now.saturating_sub(20_000);
+        rel.legs[0].last_rx_unix_ms.store(stale, Ordering::Relaxed);
+        rel.legs[1].last_rx_unix_ms.store(0, Ordering::Relaxed);
+        rel.legs[1].rtt_us.store(0, Ordering::Relaxed);
+        assert_eq!(rel.pick_reliable_lane(Some(1), None).id, 0);
+    }
+
+    #[test]
+    fn queue_delay_uses_median_and_ignores_stale_or_unmeasured() {
+        let eng = make_engine(8, true);
+        let now = now_unix_ms();
+        for i in 0..6 {
+            eng.legs[i].last_rx_unix_ms.store(now, Ordering::Relaxed);
+            eng.legs[i].base_rtt_us.store(100_000, Ordering::Relaxed);
+            eng.legs[i].rtt_us.store(110_000, Ordering::Relaxed);
+        }
+        // One noisy active lane + one stale lane + one unmeasured lane.
+        eng.legs[5].rtt_us.store(900_000, Ordering::Relaxed);
+        eng.legs[6]
+            .last_rx_unix_ms
+            .store(now.saturating_sub(30_000), Ordering::Relaxed);
+        eng.legs[6].base_rtt_us.store(100_000, Ordering::Relaxed);
+        eng.legs[6].rtt_us.store(2_000_000, Ordering::Relaxed);
+        assert_eq!(eng.queue_delay_ms(), 10);
+
+        // Link-wide congestion (4 of 6 fresh lanes at +300ms) surfaces in median.
+        for i in 2..5 {
+            eng.legs[i].rtt_us.store(400_000, Ordering::Relaxed);
+        }
+        assert_eq!(eng.queue_delay_ms(), 300);
+    }
+
+    #[test]
+    fn decay_base_rtt_escapes_double_base_lock_in() {
+        let eng = make_engine(2, true);
+        let now = now_unix_ms();
+
+        eng.legs[0].last_rx_unix_ms.store(now, Ordering::Relaxed);
+        eng.legs[0].base_rtt_us.store(100_000, Ordering::Relaxed);
+        eng.legs[0].rtt_us.store(400_000, Ordering::Relaxed);
+        eng.legs[0].window_min_rtt_us.store(350_000, Ordering::Relaxed);
+
+        // Stale leg should not decay base_rtt_us.
+        eng.legs[1]
+            .last_rx_unix_ms
+            .store(now.saturating_sub(30_000), Ordering::Relaxed);
+        eng.legs[1].base_rtt_us.store(100_000, Ordering::Relaxed);
+        eng.legs[1].rtt_us.store(400_000, Ordering::Relaxed);
+        eng.legs[1].window_min_rtt_us.store(350_000, Ordering::Relaxed);
+
+        eng.decay_base_rtts();
+
+        let new_base = eng.legs[0].base_rtt_us.load(Ordering::Relaxed);
+        assert!(new_base > 100_000 && new_base < 350_000, "unexpected base {new_base}");
+        assert_eq!(eng.legs[0].window_min_rtt_us.load(Ordering::Relaxed), 0);
+        assert_eq!(eng.legs[1].base_rtt_us.load(Ordering::Relaxed), 100_000);
+        assert_eq!(eng.legs[1].window_min_rtt_us.load(Ordering::Relaxed), 0);
+    }
 }
