@@ -54,6 +54,7 @@ targets:
         UIBackgroundModes:
           - audio
         NSLocalNetworkUsageDescription: "RTCMUX runs a local SOCKS5 proxy server on your device."
+        NSCameraUsageDescription: "RTCMUX uses the camera to scan server QR codes."
         CFBundleURLTypes:
           - CFBundleURLName: ru.rtcmux.ios
             CFBundleURLSchemes:

@@ -16,7 +16,7 @@ struct SettingsOverlayView: View {
     private let laneOptions = [2, 4, 6, 8]
 
     private var advancedSummary: String {
-        var parts = [store.lanBind ? "LAN" : "Local"]
+        var parts = [":\(store.socksPort)", store.lanBind ? "LAN" : "Local"]
         if store.ipv6Enabled {
             parts.append("IPv6")
         }
@@ -39,7 +39,7 @@ struct SettingsOverlayView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Color.black
-                .opacity(presented ? 0.68 : 0.0)
+                .opacity(presented ? 0.72 : 0.0)
                 .ignoresSafeArea()
                 .onTapGesture {
                     if portFocused {
@@ -50,9 +50,9 @@ struct SettingsOverlayView: View {
                 }
 
             sheetCard
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 10)
                 .padding(.bottom, 10)
-                .offset(y: presented ? max(0, dragOffset) : 420)
+                .offset(y: presented ? max(0, dragOffset) : 460)
                 .opacity(presented ? 1 : 0)
                 .gesture(
                     DragGesture(minimumDistance: 12)
@@ -78,7 +78,7 @@ struct SettingsOverlayView: View {
                 Button("Done") {
                     portFocused = false
                 }
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(Theme.white)
             }
         }
@@ -96,207 +96,300 @@ struct SettingsOverlayView: View {
     private var sheetCard: some View {
         VStack(spacing: 0) {
             Capsule(style: .continuous)
-                .fill(Color.white.opacity(0.18))
-                .frame(width: 34, height: 3.5)
+                .fill(Color.white.opacity(0.30))
+                .frame(width: 36, height: 4)
                 .padding(.top, 10)
-                .padding(.bottom, 12)
+                .padding(.bottom, 14)
 
             HStack {
-                Text("SETTINGS")
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .tracking(2.6)
-                    .foregroundColor(Theme.muted)
+                Text("Settings")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundColor(Theme.onSurface)
+                    .padding(.leading, 4)
 
                 Spacer()
 
-                Button {
-                    Theme.hapticLight()
+                M3SheetCloseButton {
                     commitAndClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Theme.muted)
-                        .frame(width: 28, height: 28)
-                        .background(Circle().fill(Color.white.opacity(0.06)))
                 }
-                .buttonStyle(.plain)
             }
-            .padding(.bottom, 12)
+            .padding(.bottom, 14)
 
-            toggleRow(title: "Background", isOn: store.backgroundKeepAlive, height: 48, primary: true) {
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 10) {
+                    primaryCard
+                    advancedCard
+                    footerRow
+                        .padding(.top, 4)
+                        .padding(.bottom, 2)
+                }
+            }
+            .frame(maxHeight: UIScreen.main.bounds.height * 0.68)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 16)
+        .pillBox(fill: Theme.sheet, stroke: Theme.sheetStroke, radius: 28)
+    }
+
+    private var primaryCard: some View {
+        VStack(spacing: 0) {
+            toggleRow(
+                icon: "waveform",
+                title: "Background",
+                subtitle: "Keep tunnel alive when minimized",
+                isOn: store.backgroundKeepAlive,
+                height: 64
+            ) {
                 store.backgroundKeepAlive.toggle()
                 store.saveSettings()
             }
 
-            divider
+            Rectangle()
+                .fill(Theme.divider)
+                .frame(height: 1)
+                .padding(.leading, 64)
+                .padding(.trailing, 14)
 
-            row(title: "Lanes") {
-                HStack(spacing: 4) {
-                    ForEach(laneOptions, id: \.self) { val in
-                        let active = store.laneCount == val
-                        Button {
-                            guard store.laneCount != val else { return }
-                            Theme.hapticLight()
-                            store.laneCount = val
-                            store.saveSettings()
-                            dirty = true
-                        } label: {
-                            Text("\(val)")
-                                .font(.system(size: 12, weight: active ? .bold : .regular, design: .monospaced))
-                                .foregroundColor(active ? Theme.bg : Theme.muted)
-                                .frame(width: 30, height: 26)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(active ? Theme.white : Color.clear)
-                                )
-                        }
-                        .buttonStyle(.plain)
+            VStack(spacing: 12) {
+                HStack(spacing: 12) {
+                    M3IconBadge(systemName: "point.3.connected.trianglepath.dotted")
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Lanes")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(Theme.onSurface)
+                        Text("Parallel tunnel paths")
+                            .font(.system(size: 12.5, weight: .regular))
+                            .foregroundColor(Theme.muted)
                     }
-                }
-            }
-
-            divider
-
-            row(title: "Port") {
-                TextField("10808", text: $portText)
-                    .focused($portFocused)
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.trailing)
-                    .font(.system(size: 13.5, weight: .medium, design: .monospaced))
-                    .foregroundColor(Theme.white)
-                    .frame(width: 80)
-                    .padding(.vertical, 4)
-                    .overlay(
-                        Rectangle()
-                            .fill(portFocused ? Theme.white : Color.white.opacity(0.14))
-                            .frame(height: portFocused ? 1 : 0.5),
-                        alignment: .bottom
-                    )
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                portFocused = true
-            }
-
-            divider
-
-            Button {
-                Theme.hapticLight()
-                portFocused = false
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showAdvanced.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Text("Advanced")
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundColor(showAdvanced ? Theme.white : Theme.muted)
 
                     Spacer()
 
-                    if !showAdvanced {
-                        Text(advancedSummary)
-                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                            .foregroundColor(Theme.dim)
-                            .lineLimit(1)
+                    Text("\(store.laneCount)")
+                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                        .foregroundColor(Theme.onSurface)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .pillBox(fill: Theme.badge, stroke: Color(red: 53.0 / 255.0, green: 53.0 / 255.0, blue: 53.0 / 255.0), radius: 12)
+                }
+
+                lanesSegmentedBar
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+        }
+        .pillBox(fill: Theme.card, stroke: Theme.sheetStroke, radius: 22)
+    }
+
+    private var lanesSegmentedBar: some View {
+        let activeIdx = laneOptions.firstIndex(of: store.laneCount) ?? -1
+        return HStack(spacing: 0) {
+            ForEach(Array(laneOptions.enumerated()), id: \.element) { idx, val in
+                let active = (val == store.laneCount)
+                if idx > 0 {
+                    Rectangle()
+                        .fill(Color(red: 61.0 / 255.0, green: 61.0 / 255.0, blue: 61.0 / 255.0))
+                        .frame(width: 1, height: 16)
+                        .opacity(idx == activeIdx || idx - 1 == activeIdx ? 0 : 1)
+                }
+                Button {
+                    guard store.laneCount != val else { return }
+                    Theme.hapticLight()
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        store.laneCount = val
+                    }
+                    store.saveSettings()
+                    dirty = true
+                } label: {
+                    Text("\(val)")
+                        .font(.system(size: 14, weight: active ? .bold : .medium).monospacedDigit())
+                        .foregroundColor(active ? Theme.bg : Color(red: 207.0 / 255.0, green: 207.0 / 255.0, blue: 207.0 / 255.0))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(active ? Theme.white : Color.clear)
+                        )
+                }
+                .buttonStyle(M3PressStyle(scale: 0.96))
+            }
+        }
+        .padding(3)
+        .frame(height: 44)
+        .pillBox(fill: Color(red: 37.0 / 255.0, green: 37.0 / 255.0, blue: 37.0 / 255.0), stroke: Theme.btnStroke, radius: 22)
+    }
+
+    private var advancedCard: some View {
+        VStack(spacing: 0) {
+            Button {
+                Theme.hapticLight()
+                portFocused = false
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    showAdvanced.toggle()
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    M3IconBadge(systemName: "slider.horizontal.3")
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Advanced")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(Theme.onSurface)
+                        if !showAdvanced {
+                            Text(advancedSummary)
+                                .font(.system(size: 12.5, weight: .regular).monospacedDigit())
+                                .foregroundColor(Theme.muted)
+                                .lineLimit(1)
+                        }
                     }
 
+                    Spacer(minLength: 8)
+
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(Theme.dim)
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(Theme.muted)
                         .rotationEffect(.degrees(showAdvanced ? 90 : 0))
                 }
-                .frame(height: 44)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .frame(minHeight: 62)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             if showAdvanced {
                 VStack(spacing: 0) {
-                    toggleRow(title: "LAN access", isOn: store.lanBind, height: 40, primary: false) {
+                    cardDivider
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("SOCKS port")
+                                .font(.system(size: 14.5, weight: .medium))
+                                .foregroundColor(Theme.onSurface)
+                            Text("Local proxy port")
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundColor(Theme.muted)
+                        }
+                        Spacer(minLength: 8)
+                        TextField("10808", text: $portText)
+                            .focused($portFocused)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.center)
+                            .font(.system(size: 14.5, weight: .semibold).monospacedDigit())
+                            .foregroundColor(Theme.onSurface)
+                            .frame(width: 96, height: 44)
+                            .pillBox(
+                                fill: Theme.field,
+                                stroke: portFocused ? Theme.white : Theme.outline,
+                                radius: 14,
+                                lineWidth: portFocused ? 1.8 : 1.1
+                            )
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(minHeight: 60)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        portFocused = true
+                    }
+
+                    cardDivider
+
+                    toggleRow(
+                        icon: nil,
+                        title: "LAN access",
+                        subtitle: "Bind proxy to 0.0.0.0",
+                        isOn: store.lanBind,
+                        height: 60
+                    ) {
                         store.lanBind.toggle()
                         store.saveSettings()
                         dirty = true
                     }
 
-                    toggleRow(title: "IPv6", isOn: store.ipv6Enabled, height: 40, primary: false) {
+                    cardDivider
+
+                    toggleRow(
+                        icon: nil,
+                        title: "IPv6",
+                        subtitle: "Dual-stack routing",
+                        isOn: store.ipv6Enabled,
+                        height: 60
+                    ) {
                         store.ipv6Enabled.toggle()
                         store.saveSettings()
                         dirty = true
                     }
 
-                    toggleRow(title: "QUIC", isOn: store.quicEnabled, height: 40, primary: false) {
+                    cardDivider
+
+                    toggleRow(
+                        icon: nil,
+                        title: "QUIC",
+                        subtitle: "Allow UDP transport",
+                        isOn: store.quicEnabled,
+                        height: 60
+                    ) {
                         store.quicEnabled.toggle()
                         store.saveSettings()
                         dirty = true
                     }
                 }
-                .padding(.bottom, 4)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
+        }
+        .pillBox(fill: Theme.card, stroke: Theme.sheetStroke, radius: 22)
+    }
 
-            HStack {
-                Text("v\(store.appVersion)")
-                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                    .foregroundColor(Theme.dim)
+    private var footerRow: some View {
+        HStack {
+            Text("Version \(store.appVersion)")
+                .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                .foregroundColor(Theme.dim)
+                .padding(.leading, 4)
 
-                Spacer()
+            Spacer()
 
-                Button {
-                    Theme.hapticLight()
-                    portFocused = false
-                    store.resetSettings()
-                    portText = String(store.socksPort)
-                    dirty = true
-                } label: {
+            Button {
+                Theme.hapticLight()
+                portFocused = false
+                store.resetSettings()
+                portText = String(store.socksPort)
+                dirty = true
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 12, weight: .bold))
                     Text("Reset")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(hasCustomSettings ? Theme.muted : Theme.dim)
-                        .padding(.vertical, 6)
-                        .padding(.leading, 12)
+                        .font(.system(size: 13, weight: .semibold))
                 }
-                .buttonStyle(.plain)
-                .disabled(!hasCustomSettings)
+                .foregroundColor(hasCustomSettings ? Theme.onSurface : Theme.dim)
+                .padding(.horizontal, 15)
+                .frame(height: 38)
+                .pillBox(
+                    fill: hasCustomSettings ? Theme.cardHi : Color(red: 23.0 / 255.0, green: 23.0 / 255.0, blue: 23.0 / 255.0),
+                    stroke: hasCustomSettings ? Color(red: 56.0 / 255.0, green: 56.0 / 255.0, blue: 56.0 / 255.0) : Color(red: 36.0 / 255.0, green: 36.0 / 255.0, blue: 36.0 / 255.0),
+                    radius: 19
+                )
             }
-            .padding(.top, 10)
-            .padding(.bottom, 12)
+            .buttonStyle(M3PressStyle(scale: 0.95))
+            .disabled(!hasCustomSettings)
         }
-        .padding(.horizontal, 20)
-        .background(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(Color(red: 12.0 / 255.0, green: 12.0 / 255.0, blue: 12.0 / 255.0))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .stroke(Color.white.opacity(0.09), lineWidth: 1)
-        )
     }
 
-    private var divider: some View {
+    private var cardDivider: some View {
         Rectangle()
-            .fill(Color.white.opacity(0.07))
-            .frame(height: 0.5)
-    }
-
-    private func row<Control: View>(
-        title: String,
-        @ViewBuilder control: () -> Control
-    ) -> some View {
-        HStack(spacing: 12) {
-            Text(title)
-                .font(.system(size: 14, weight: .regular))
-                .foregroundColor(Theme.white)
-            Spacer(minLength: 8)
-            control()
-        }
-        .frame(height: 48)
+            .fill(Theme.divider)
+            .frame(height: 1)
+            .padding(.horizontal, 14)
     }
 
     private func toggleRow(
+        icon: String?,
         title: String,
+        subtitle: String,
         isOn: Bool,
         height: CGFloat,
-        primary: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button {
@@ -305,13 +398,26 @@ struct SettingsOverlayView: View {
             action()
         } label: {
             HStack(spacing: 12) {
-                Text(title)
-                    .font(.system(size: primary ? 14 : 13, weight: .regular))
-                    .foregroundColor(primary ? Theme.white : Theme.muted)
+                if let iconName = icon {
+                    M3IconBadge(systemName: iconName)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: icon != nil ? 15 : 14.5, weight: .medium))
+                        .foregroundColor(Theme.onSurface)
+                    Text(subtitle)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundColor(Theme.muted)
+                        .lineLimit(1)
+                }
+
                 Spacer(minLength: 8)
-                MinimalToggleView(isOn: isOn)
+                M3SwitchView(isOn: isOn)
             }
-            .frame(height: height)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .frame(minHeight: height)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -358,27 +464,5 @@ struct SettingsOverlayView: View {
             from: nil,
             for: nil
         )
-    }
-}
-
-private struct MinimalToggleView: View {
-    let isOn: Bool
-
-    var body: some View {
-        ZStack(alignment: isOn ? .trailing : .leading) {
-            Capsule(style: .continuous)
-                .fill(isOn ? Theme.white : Color.white.opacity(0.10))
-                .frame(width: 40, height: 22)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(isOn ? Color.clear : Color.white.opacity(0.14), lineWidth: 0.8)
-                )
-
-            Circle()
-                .fill(isOn ? Theme.bg : Theme.muted)
-                .frame(width: 16, height: 16)
-                .padding(.horizontal, 3)
-        }
-        .animation(.spring(response: 0.22, dampingFraction: 0.84), value: isOn)
     }
 }
